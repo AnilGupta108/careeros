@@ -1,0 +1,10 @@
+# Third-party source pulled for audit only; never commit or ship it.
+.research/
+.env
+*.key
+
+data/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/

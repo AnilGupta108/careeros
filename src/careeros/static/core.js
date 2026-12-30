@@ -2,22 +2,27 @@
 // Untrusted text is only ever inserted via text nodes; icons come from the static table below.
 const $ = (s, r = document) => r.querySelector(s);
 const NS = "http://www.w3.org/2000/svg";
-const state = { user: null, csrf: "", page: "home", theme: localStorage.getItem("theme") || "light", version: "" };
-document.documentElement.dataset.theme = state.theme;
+const state = { user: null, csrf: "", page: "home", theme: "light", version: "" };
+applyPrefs(); // prefs.js already applied them once; this keeps core.js correct if the script order ever changes
+state.theme = Prefs.resolvedTheme();
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || "");
 const MOD_KEY = IS_MAC ? "⌘K" : "Ctrl K";
 
 // Single theme contract: state.theme + localStorage "theme" + <html data-theme>. Toggles carrying data-theme-toggle stay in sync.
+// setTheme() is an explicit light/dark choice; "system" is chosen on the Appearance & device page. Prefs keeps localStorage "theme" in sync.
 function setTheme(theme) {
-  state.theme = theme === "dark" ? "dark" : "light";
-  localStorage.setItem("theme", state.theme);
-  document.documentElement.dataset.theme = state.theme;
+  Prefs.set({ theme: theme === "dark" ? "dark" : "light" });
+  syncThemeUi();
+}
+function syncThemeUi() {
+  state.theme = Prefs.resolvedTheme();
   document.querySelectorAll("[data-theme-toggle]").forEach((b) => {
     b.setAttribute("aria-pressed", String(state.theme === "dark"));
     const ico = b.querySelector(".ico path"); if (ico) ico.setAttribute("d", ICONS[state.theme === "dark" ? "sun" : "moon"]);
   });
 }
 const toggleTheme = () => setTheme(state.theme === "dark" ? "light" : "dark");
+Prefs.on(syncThemeUi); // live OS changes (theme = system) and changes from the settings page
 
 function h(tag, attrs, ...kids) {
   const el = document.createElement(tag);
@@ -70,6 +75,7 @@ const ICONS = {
   trendUp: "M3 17l6-6 4 4 8-8M15 7h6v6", trendDown: "M3 7l6 6 4-4 8 8M15 17h6v-6",
   layers: "M12 3l9 5-9 5-9-5zM3 13l9 5 9-5", user: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21a8 8 0 0 1 16 0",
   cmd: "M9 6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3z",
+  mysettings: "M3 4h18v12H3zM8 20h8M12 16v4", download: "M12 3v12M7 10l5 5 5-5M4 21h16", upload: "M12 15V3M7 8l5-5 5 5M4 21h16", reset: "M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5",
 };
 function icon(name) {
   const s = document.createElementNS(NS, "svg");
@@ -100,8 +106,11 @@ const patch = (p, body) => api(p, { method: "PATCH", body });
 const del = (p) => api(p, { method: "DELETE" });
 
 function toast(msg, err) {
-  let box = $(".toasts"); if (!box) { box = h("div", { class: "toasts" }); document.body.append(box); }
-  const t = h("div", { class: "toast" + (err ? " err" : "") }, msg); box.append(t); setTimeout(() => t.remove(), err ? 6000 : 3200);
+  let box = $(".toasts"); if (!box) { box = h("div", { class: "toasts", role: "status", "aria-live": "polite" }); document.body.append(box); }
+  const secs = Prefs.get("toast"), t = h("div", { class: "toast" + (err ? " err" : "") }, h("span", {}, msg));
+  if (secs === 0) t.append(h("button", { class: "toast-x", type: "button", "aria-label": "Dismiss notification", onclick: () => t.remove() }, icon("x")));
+  box.append(t);
+  if (secs !== 0) setTimeout(() => t.remove(), Math.max(err ? 6000 : 3200, secs * 1000));
 }
 async function act(fn, ok) { try { const r = await fn(); if (ok) toast(ok); return r; } catch (e) { toast(e.message, true); } }
 

@@ -1,7 +1,7 @@
 "use strict";
 const NAV = [
   ["Workspace", [["home", "Command center"], ["hunt", "Job hunt"], ["inbox", "Approvals"], ["mail", "Email"], ["outreach", "Outreach"], ["copilot", "AI Copilot"], ["status", "Live status"], ["github", "GitHub"], ["linkedin", "LinkedIn"], ["jobs", "Jobs"], ["pipeline", "Pipeline"]]],
-  ["Profile", [["profile", "Profile & facts"], ["prefs", "Preferences"], ["resumes", "Resumes"]]],
+  ["Profile", [["profile", "Profile & facts"], ["prefs", "Preferences"], ["resumes", "Resumes"], ["mysettings", "Appearance & device"]]],
   ["Automation", [["sources", "Sources"], ["queue", "Queue & schedules"], ["integrations", "Integrations"], ["credentials", "Vault"]]],
   ["Admin", [["cloud", "Cloud"], ["ai", "AI & APIs"], ["data", "Data browser"], ["sql", "SQL console"], ["users", "Users"], ["settings", "Settings"], ["audit", "Audit log"], ["backups", "Backups"]]],
 ];
@@ -160,7 +160,7 @@ function shell() {
     h("div", { class: "brand" }, h("div", { class: "logo" }, icon("bolt")), h("div", { class: "brand-x" }, h("span", { class: "brand-n" }, "CareerOS"),
       h("span", { class: "env", title: state.version ? `Running locally · version ${state.version}` : "Running locally on this machine" }, h("i", { class: "env-dot" }), "Local", state.version ? h("span", { class: "env-v" }, "v" + state.version) : null))),
     h("nav", { class: "nav", "aria-label": "Main" }, NAV.map(([group, items]) => h("div", { class: "nav-g" }, h("div", { class: "nav-h" }, group),
-      items.map(([id, label]) => h("a", { "data-p": id, href: "#" + id, role: "link", tabindex: "0", onclick: (e) => { e.preventDefault(); closeMenu(); go(id); },
+      items.map(([id, label]) => h("a", { "data-p": id, class: Prefs.isAdvancedPage(id) ? "adv" : null, href: "#" + id, role: "link", tabindex: "0", title: label, onclick: (e) => { e.preventDefault(); closeMenu(); go(id); },
         onkeydown: (e) => { if (e.key === " ") { e.preventDefault(); closeMenu(); go(id); } } },
         icon(id), h("span", { class: "nav-l" }, label), id === "inbox" ? h("span", { class: "badge", id: "inbox-badge", hidden: true, "aria-label": "awaiting approval" }) : null))))),
     h("div", { class: "side-foot" },
@@ -182,11 +182,19 @@ function shell() {
   const skip = h("a", { class: "skip", href: "#page", onclick: (e) => { e.preventDefault(); $("#page").focus(); } }, "Skip to content");
   $("#app").replaceChildren(skip, h("div", { class: "shell" }, side, h("div", { class: "scrim", "aria-hidden": "true", onclick: closeMenu }),
     h("div", { class: "main" }, top, h("main", { class: "page", id: "page", tabindex: "-1" }))));
+  const SEQ = { h: "home", j: "jobs", i: "inbox", p: "pipeline", r: "resumes", a: "mysettings" };
+  let seqAt = 0;
   document.onkeydown = (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); palette(); }
-    else if (e.key === "Escape" && document.body.classList.contains("menu-open")) closeMenu();
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); palette(); return; }
+    if (e.key === "Escape" && document.body.classList.contains("menu-open")) { closeMenu(); return; }
+    const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.target.isContentEditable;
+    if (!Prefs.get("shortcuts") || typing || e.ctrlKey || e.metaKey || e.altKey || document.querySelector(".ov, .pal")) return;
+    if (e.key === "?") { e.preventDefault(); shortcutSheet(); }
+    else if (Date.now() - seqAt < 1500 && SEQ[e.key]) { e.preventDefault(); seqAt = 0; go(SEQ[e.key]); }
+    else if (e.key === "g") seqAt = Date.now();
   };
-  go(location.hash.slice(1) in TITLES ? location.hash.slice(1) : "home");
+  const hashPage = location.hash.slice(1), role = state.user.role;
+  go(hashPage in TITLES ? hashPage : Prefs.landingFor(role) in TITLES ? Prefs.landingFor(role) : "home");
   startLive();
 }
 
@@ -307,6 +315,7 @@ function userMenu(anchor, acct) {
     h("div", { class: "umenu-h" }, h("b", {}, state.user.username), h("span", {}, state.user.role)),
     item(state.theme === "dark" ? "sun" : "moon", state.theme === "dark" ? "Light mode" : "Dark mode", toggleTheme),
     item(acct[0], acct[1], () => go(acct[0])),
+    item("mysettings", "Appearance & device", () => go("mysettings")),
     h("div", { class: "umenu-sep", role: "separator" }),
     item("logout", "Sign out", signOut));
   const items = () => [...menu.querySelectorAll(".umenu-i")];
@@ -331,7 +340,7 @@ function palette() {
   if (document.querySelector(".pal")) return;
   const groupOf = Object.fromEntries(NAV.flatMap(([g, items]) => items.map(([id]) => [id, g])));
   const entries = [
-    ...Object.entries(TITLES).map(([id, t]) => ({ g: "Navigate", t, i: id, hint: groupOf[id], f: () => go(id) })),
+    ...Object.entries(TITLES).filter(([id]) => !(Prefs.get("mode") === "simple" && Prefs.isAdvancedPage(id))).map(([id, t]) => ({ g: "Navigate", t, i: id, hint: groupOf[id], f: () => go(id) })),
     { g: "Actions", t: "Run autopilot", i: "bolt", hint: "Find · score · prepare", f: runAutopilot },
     { g: "Actions", t: "Review approvals", i: "inbox", hint: "Manual", f: () => go("inbox") },
     { g: "Actions", t: "Start a job hunt", i: "hunt", f: () => go("hunt") },
@@ -670,7 +679,7 @@ PAGES.hunt = async () => {
     f.years.setAttribute("aria-invalid", String(yBad)); f.salary.setAttribute("aria-invalid", String(sBad));
     yearsMsg.className = "f-msg" + (yBad ? " err" : ""); yearsMsg.textContent = yBad ? "Enter a number of years between 0 and 60." : "Total professional experience.";
     prefix.textContent = symbol(f.ccy.value);
-    salaryMsg.className = "f-msg" + (sBad ? " err" : "");
+    salaryMsg.className = "f-msg sens" + (sBad ? " err" : "");
     if (sBad) salaryMsg.textContent = "Salary can't be negative.";
     else if (!(+s > 0)) salaryMsg.textContent = "Minimum per year. Leave blank for no floor.";
     else if (f.ccy.value === "INR") {
@@ -1446,9 +1455,9 @@ PAGES.linkedin = async () => {
 
   let connectCard;
   if (st.connected) {
-    connectCard = h("div", { class: "card" }, h("div", { class: "row sp" }, h("div", {}, h("h3", { style: "margin:0" }, st.name || "LinkedIn member"), h("div", { class: "mute" }, st.email || ""),
+    connectCard = h("div", { class: "card" }, h("div", { class: "row sp" }, h("div", {}, h("h3", { style: "margin:0" }, st.name || "LinkedIn member"), h("div", { class: "mute sens" }, st.email || ""),
       h("div", { style: "margin-top:4px" }, st.expired ? tag("sign-in expired", "bad") : tag("connected", "good"), " ", st.can_post ? tag("can post", "info") : tag("no posting permission", "warn")),
-      h("div", { class: "mute", style: "font-size:12px;margin-top:4px" }, st.expires_at ? `Expires ${new Date(st.expires_at * 1000).toLocaleString()} (${st.days_left} day(s) left)` : "Expiration unknown")),
+      h("div", { class: "mute", style: "font-size:12px;margin-top:4px" }, st.expires_at ? `Expires ${fmt.dateTime(st.expires_at * 1000)} (${st.days_left} day(s) left)` : "Expiration unknown")),
       canWrite() ? h("div", { class: "row" }, st.expired ? h("button", { class: "btn pri", onclick: async () => { const r = await act(() => post("/api/linkedin/connect")); if (r?.authorization_url) location.assign(r.authorization_url); } }, "Sign in again") : h("button", { class: "btn", onclick: async () => { if (await act(() => post("/api/linkedin/refresh"), "LinkedIn profile refreshed")) refresh(); } }, "Refresh profile"),
         h("button", { class: "btn ghost sm", onclick: async () => { if (await confirmBox("Disconnect LinkedIn?", "Disconnect", true) && await act(() => del("/api/linkedin/connection"))) refresh(); } }, "Disconnect")) : h("p", { class: "mute" }, "Viewer access is read-only. Ask an operator to refresh, sign in again or disconnect LinkedIn.")));
   } else {
@@ -1874,9 +1883,9 @@ PAGES.ai = async () => {
     { label: "Provider", render: (e) => h("div", {}, h("b", {}, e.label), h("div", { class: "mute" }, e.id)) },
     { label: "Models (tried in order)", render: (e) => h("div", {}, h("span", { class: "mono" }, e.model),
       (e.models_tried || []).length > 1 ? h("div", { class: "mute", style: "font-size:12px" }, "then ", e.models_tried.slice(1).join(" → ")) : null,
-      Object.keys(e.paused_models || {}).length ? h("div", { class: "chips", style: "margin-top:4px" }, Object.entries(e.paused_models).map(([m, p]) => tag(`${m} rate-limited until ${new Date(p.until).toLocaleTimeString()}`, "warn"))) : null) },
+      Object.keys(e.paused_models || {}).length ? h("div", { class: "chips", style: "margin-top:4px" }, Object.entries(e.paused_models).map(([m, p]) => tag(`${m} rate-limited until ${fmt.time(p.until)}`, "warn"))) : null) },
     { label: "Key", render: (e) => P[e.provider]?.key ? status(e.has_api_key, "saved", "missing") : tag("not needed") },
-    { label: "Status", render: (e) => !e.enabled ? tag("off") : e.cooldown ? tag(`paused: ${e.cooldown.reason} until ${new Date(e.cooldown.until).toLocaleTimeString()}`, "warn") : tag("active", "good") },
+    { label: "Status", render: (e) => !e.enabled ? tag("off") : e.cooldown ? tag(`paused: ${e.cooldown.reason} until ${fmt.time(e.cooldown.until)}`, "warn") : tag("active", "good") },
     { label: "", render: (e) => h("div", { class: "row" }, h("button", { class: "btn sm", onclick: () => test(e.id) }, "Test"), h("button", { class: "btn sm", onclick: () => modelsDrawer(e) }, "Models"), h("button", { class: "btn sm", onclick: () => fill(e) }, "Edit"),
       h("button", { class: "btn sm ghost bad", onclick: async () => { if (await confirmBox(`Remove ${e.label} (${e.id}) and its key?`, "Remove", true) && await act(() => del(`/api/admin/llm/providers/${e.id}`))) refresh(); } }, "Remove")) },
   ], chain) : empty("No AI provider yet", "Add one below. Add several to get automatic failover.");

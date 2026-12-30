@@ -36,7 +36,16 @@ async function boot() {
 
 function loginView(setup) {
   if (setup) return localLoginView(true);
-  fetch("/api/login/options").then((r) => r.json()).catch(() => ({})).then((o) => (o.supabase ? supabaseLoginView(o) : localLoginView(false)));
+  fetch("/api/login/options").then((r) => r.json()).catch(() => ({})).then((o) => userLoginView(o || {}));
+}
+
+// Admin signs in with the local administrator account; users sign in with email (when enabled) or a local account.
+function userLoginView(opts) { return opts.supabase ? supabaseLoginView(opts) : localLoginView(false, null, opts, "user"); }
+
+function loginTabs(active, opts) {
+  const tab = (key, label) => h("button", { type: "button", role: "tab", class: active === key ? "on" : "", "aria-selected": String(active === key),
+    onclick: () => (key === "admin" ? localLoginView(false, null, opts, "admin") : userLoginView(opts)) }, label);
+  return h("div", { class: "seg login-tabs", role: "tablist", "aria-label": "Sign in as" }, tab("admin", "Admin"), tab("user", "User"));
 }
 
 function supabaseLoginView(opts) {
@@ -62,27 +71,31 @@ function supabaseLoginView(opts) {
   paint();
   $("#app").replaceChildren(h("div", { class: "login" }, h("div", { class: "card" },
     h("div", { class: "brand", style: "padding:0 0 18px" }, h("div", { class: "logo" }, icon("bolt")), "CareerOS"),
-    title, sub, email, h("div", { style: "height:10px" }), pass, main, opts.signup ? toggle : null,
-    h("button", { class: "btn", style: "width:100%;justify-content:center;margin-top:8px", onclick: () => localLoginView(false, () => supabaseLoginView(opts)) }, "Use a local account instead"))));
+    loginTabs("user", opts), title, sub, email, h("div", { style: "height:10px" }), pass, main, opts.signup ? toggle : null)));
   email.focus();
 }
 
-function localLoginView(setup, back) {
-  const user = h("input", { placeholder: "Username", autocomplete: "username" }), pass = h("input", { type: "password", placeholder: setup ? "Password (12+ characters)" : "Password", autocomplete: setup ? "new-password" : "current-password" });
-  const sb = back ? h("button", { class: "btn", style: "width:100%;justify-content:center;margin-top:8px", onclick: back }, "Back to email sign-in") : null;
+function localLoginView(setup, back, opts = {}, as = "admin") {
+  const isAdmin = as === "admin";
+  const user = h("input", { placeholder: "Username", autocomplete: "username", autocapitalize: "off", spellcheck: "false" }), pass = h("input", { type: "password", placeholder: setup ? "Password (12+ characters)" : "Password", autocomplete: setup ? "new-password" : "current-password" });
+  const sb = back ? h("button", { class: "btn", style: "width:100%;justify-content:center;margin-top:8px", onclick: back }, "Back") : null;
   const go = async () => {
     try {
       if (setup) await post("/api/setup", { username: user.value, password: pass.value });
       const r = await post("/api/login", { username: user.value, password: pass.value });
-      if (r.mfa_required) return totpLoginView(() => localLoginView(false, back));
+      if (r.mfa_required) return totpLoginView(() => localLoginView(false, back, opts, as));
       state.user = r.user; state.csrf = r.csrf; shell();
     } catch (e) { toast(e.message, true); }
   };
   pass.addEventListener("keydown", (e) => e.key === "Enter" && go());
+  const sub = setup ? "First run: this account becomes the administrator."
+    : isAdmin ? "Sign in with the administrator account to manage cloud services, keys and access."
+      : "Sign in with the account your administrator created for you. Email sign-up appears here once an admin enables it under Cloud.";
   $("#app").replaceChildren(h("div", { class: "login" }, h("div", { class: "card" },
     h("div", { class: "brand", style: "padding:0 0 18px" }, h("div", { class: "logo" }, icon("bolt")), "CareerOS"),
-    h("h2", { style: "margin:0 0 4px" }, setup ? "Create the admin account" : "Welcome back"),
-    h("p", { class: "mute", style: "margin:0 0 12px" }, setup ? "First run: this account becomes the administrator." : "Sign in to your local workspace."),
+    setup ? null : loginTabs(as, opts),
+    h("h2", { style: "margin:0 0 4px" }, setup ? "Create the admin account" : isAdmin ? "Admin sign-in" : "Welcome back"),
+    h("p", { class: "mute", style: "margin:0 0 12px" }, sub),
     user, h("div", { style: "height:10px" }), pass, h("button", { class: "btn pri", style: "width:100%;justify-content:center;margin-top:16px", onclick: go }, setup ? "Create & sign in" : "Sign in"), sb)));
   user.focus();
 }

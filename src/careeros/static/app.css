@@ -318,6 +318,9 @@ pre.rt{background:var(--surface-2);border:1px solid var(--line);border-radius:va
 .login .brand{padding:0 0 20px!important}
 .login input{min-height:38px}
 .login .btn{min-height:38px}
+.login .login-tabs{display:flex;width:100%;margin-bottom:16px}
+.login .login-tabs button{flex:1;justify-content:center;min-height:34px}
+@media(max-width:480px){.login{min-height:100dvh;padding:16px;align-items:start;padding-top:8vh}.login .card{padding:24px}.login input,.login .btn{font-size:16px;min-height:44px}}
 
 .sw{position:relative;width:36px;height:20px;background:var(--surface-3);box-shadow:inset 0 0 0 1px var(--line2);border-radius:99px;cursor:pointer;flex:none;transition:background var(--dur) var(--ease)}
 .sw:after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25),0 0 0 .5px rgba(0,0,0,.06);transition:transform var(--dur) var(--ease)}

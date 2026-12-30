@@ -1,0 +1,57 @@
+repository,category,feature_relevance,source_quality,maintenance,test_coverage,security,windows_compatibility,local_deployment,resource_efficiency,extensibility,integration_complexity,score_status,notes
+Shanupower/career-os,integrated product,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+vesaias/JobNavigator,integrated product,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+applypack/applypack,integrated product,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+Gsync/jobsync,integrated product,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+AienTech/dossier,integrated product,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+gleis/JobHunter,integrated product,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+Orbitumaiopensource/Orbitapply,integrated product,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+eugenpro/jobcompass,integrated product,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+0miee/jobsmith,integrated product,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+KunalScriptz/jobforgex,integrated product,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+abdulrbasit/job-hunter,integrated product,,,,,,,,,,,NOT_SCORABLE,GitHub returned 404
+Forge-Lee/job_agent,integrated product,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+NevilPatel01/JobPilot,integrated product,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+AbhishekMandapmalvi/AutoApply,integrated product,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+TammineniTanay/JobAgent,integrated product,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+artlywin610/job-application-agent,integrated product,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+shamiquekhan/ApplyJin,integrated product,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+ilyakarakotov/auto-apply,integrated product,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+sbalajir2909/autoapply,integrated product,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+OpenTechnology14/Job-Hunter,integrated product,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+CryptoJones/OSApplyTrack,tracking,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+mquadros/job-tracker,tracking,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+romprod/application-tracker,tracking,,,,,,,,,,,NOT_SCORABLE,GitHub returned 404
+imanashoorii/job-tracker,tracking,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+sivasankar55/CareerTrack,tracking,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+LucasFenaux/job-application-tracker,tracking,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+pmitchell-dev/JobBoard,tracking,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+Simplificatedd/JobApplicationTracker,tracking,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+kalil0321/ats-scrapers,discovery,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+nipunsomani/job-forager,discovery,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+GetAnything-1/ats-jobs-scraper,discovery,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+x0ry/careercrate,discovery,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+speedyapply/JobSpy,discovery,,,,,,,,,,,NOT_SCORED,Metadata and root listing only; README proxy-bypass workflow rejected for CareerOS
+srbhr/Resume-Matcher,resume,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+ryankamiri/tailor-tom,resume,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+aadya940/autoresume,resume,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+artbyjazi/simply-apply,resume,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+stevenha75/codex-resume-tailoring-skill,resume,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+akhil-dara/CVAurum,resume,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+mdfarhankc/resumecraft,resume,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+Shanidhya01/Resume-Builder,resume,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+AbdelftahZowail/Quickly,communication,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+inboxjoy/inboxjoy,communication,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+Medsee-AI/dripbox,communication,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+ChrisAIAgent/EmailAutomation,communication,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+soyturkardaburak/ai-email-triage,communication,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+Samuelmopuri/Email-Triage-Assistant,communication,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+seb-krols/email_triage,communication,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+fazlerocks/jevmail,communication,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+interviewcrew/codebase,interview,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+browser-use/browser-use,infrastructure,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+browser-use/browser-harness,infrastructure,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+browserbase/stagehand,infrastructure,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+langchain-ai/langgraph,infrastructure,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+BerriAI/litellm,infrastructure,,,,,,,,,,,NOT_SCORED,Metadata and root listing only
+microsoft/playwright,infrastructure,,,,,,,,,,,NOT_SCORED,Metadata and root listing only

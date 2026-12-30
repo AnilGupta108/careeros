@@ -15,7 +15,7 @@ Open `http://127.0.0.1:8765`. On first run, create the local administrator accou
 
 Railway builds the root `Dockerfile`. Configure the service as follows:
 
-1. Connect the GitHub repository containing this project (the repository root must include `Dockerfile`, `pyproject.toml`, and `src\careeros`). Keep the Railway root directory as `/`.
+1. Connect the GitHub repository containing this project on the `careeros` branch (the repository root must include `Dockerfile`, `pyproject.toml`, and `src\careeros`). Keep the Railway root directory as `/`.
 2. Add a Railway Volume mounted at `/data`. The SQLite database, encryption key, backups, and logs are stored there; without this volume, they will not survive a redeploy. The container entrypoint fixes volume ownership and then runs CareerOS as a non-root user.
 3. Set `CAREEROS_SECURE_COOKIES=1` in the Railway service variables.
 4. Deploy and wait for the `/api/health` health check. Visit the generated HTTPS domain and create the administrator account.

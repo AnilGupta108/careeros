@@ -6,7 +6,7 @@ CareerOS is a single Python/FastAPI service. The repository root contains a Dock
 
 Connect `AnilGupta108/careeros` on the `careeros` branch after that branch has been pushed. The repository root must include `Dockerfile`, `pyproject.toml`, and `src/careeros/`. Set Railway's root directory to `/`. In the service's build settings, select the Dockerfile builder if it is not selected automatically. The `railway.json` file configures deployment health/restart behavior; Railway's source branch is selected in service settings, not in that file.
 
-The currently connected `AnilGupta108/careeros` repository was reported by Railway as containing only a Playwright README. This local workspace contains the CareerOS source, but it has no configured Git remote and its project files are uncommitted. It must be safely published to the intended GitHub repository before Railway can build it.
+The `careeros` branch contains the CareerOS source and must be selected as the Railway service branch. Do not declare `VOLUME /data` in the Dockerfile; Railway volumes are attached in the service settings.
 
 ## 2. Configure the service
 

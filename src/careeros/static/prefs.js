@@ -45,6 +45,16 @@ const Prefs = (() => {
     landing: "", blur: false, locale: "auto", dateFmt: "auto", currency: "USD", toast: 3, shortcuts: true,
   });
   const KEYS = Object.keys(DEFAULTS);
+  // Setting groups (used by "Reset section") and one-click bundles (applied as a plain patch, so they are validated like any other write).
+  const GROUPS = {
+    look: ["theme", "accent", "density", "fontScale"], work: ["mode", "sidebar", "landing", "toast", "shortcuts"],
+    a11y: ["motion", "contrast"], region: ["locale", "dateFmt", "currency"], privacy: ["blur"],
+  };
+  const PRESETS = [
+    { id: "focus", label: "Focus", icon: "target", desc: "Simple mode, compact density, reduced motion.", patch: { mode: "simple", density: "compact", motion: "reduce" } },
+    { id: "presentation", label: "Presentation", icon: "mysettings", desc: "Blur sensitive values, larger text, high contrast.", patch: { blur: true, fontScale: 125, contrast: "high" } },
+    { id: "power", label: "Power user", icon: "bolt", desc: "Advanced mode, compact density, shortcuts on.", patch: { mode: "advanced", density: "compact", shortcuts: true } },
+  ];
 
   const store = {
     get(k) { try { return localStorage.getItem(k); } catch { return null; } },
@@ -120,6 +130,15 @@ const Prefs = (() => {
     return ok;
   }
   function reset() { prefs = { ...DEFAULTS }; store.del(KEY); applyPrefs(); notify(); }
+  function resetKeys(keys) { const patch = {}; keys.forEach((k) => { if (k in DEFAULTS) patch[k] = DEFAULTS[k]; }); return set(patch); }
+  const atDefaults = (keys) => keys.every((k) => prefs[k] === DEFAULTS[k]);
+  const matches = (patch) => Object.keys(patch).every((k) => prefs[k] === patch[k]);
+  // Bytes this origin keeps in localStorage (UTF-16 keys and values), and how much of that is these preferences.
+  function usage() {
+    let total = 0, mine = 0;
+    try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i), n = (k.length + (localStorage.getItem(k) || "").length) * 2; total += n; if (k === KEY) mine = n; } } catch { return null; }
+    return { total, mine };
+  }
   // Settings travel as plain JSON containing only the allow-listed keys above (no tokens, cookies, or account data).
   function exportJson() { return JSON.stringify({ app: "careeros.prefs", version: 1, prefs: { ...prefs } }, null, 2); }
   function importJson(text) {
@@ -165,6 +184,7 @@ const Prefs = (() => {
   });
   return {
     KEY, DEFAULTS, ACCENTS, LOCALES, CURRENCIES, PAGE_IDS, ADVANCED_PAGES, ADMIN_PAGES,
+    GROUPS, PRESETS, resetKeys, atDefaults, matches, usage,
     get: (k) => prefs[k], all: () => ({ ...prefs }), set, reset, apply: applyPrefs, on: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
     resolvedTheme, accentOk, accentFor, contrast, exportJson, importJson, canSee, landingFor, fmt,
     isAdvancedPage: (id) => ADVANCED_PAGES.includes(id),

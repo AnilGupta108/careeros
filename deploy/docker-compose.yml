@@ -1,0 +1,23 @@
+services:
+  app:
+    build: ..
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      CAREEROS_SECURE_COOKIES: "1"
+    volumes:
+      - careeros-data:/data
+    expose: ["8765"]
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [app]
+    ports: ["80:80", "443:443"]
+    environment:
+      DOMAIN: ${DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+volumes:
+  careeros-data:
+  caddy-data:

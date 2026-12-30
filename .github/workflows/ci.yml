@@ -1,0 +1,30 @@
+name: ci
+on:
+  push: { branches: [main] }
+  pull_request:
+permissions: { contents: read }
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -e ".[dev]" pip-audit
+      - run: pytest -q
+      - run: pip-audit
+        continue-on-error: true
+      - run: docker build -t careeros .
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy over SSH
+        env:
+          KEY: ${{ secrets.VM_SSH_KEY }}
+          HOST: ${{ secrets.VM_HOST }}
+        run: |
+          install -m 600 /dev/null key; printf '%s\n' "$KEY" > key
+          ssh -i key -o StrictHostKeyChecking=accept-new ubuntu@"$HOST" \
+            'cd ~/careeros && git pull --ff-only && bash deploy/deploy.sh'

@@ -1,0 +1,13 @@
+.venv
+.research
+data
+build
+tests
+docs
+.git
+.github
+__pycache__
+*.pyc
+.env
+deploy/.env
+deploy/backups

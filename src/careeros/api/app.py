@@ -144,9 +144,12 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
                 return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
         resp = await call_next(request)
         resp.headers["X-Content-Type-Options"] = "nosniff"
-        resp.headers["X-Frame-Options"] = "DENY"
+        # Resume Studio previews its own PDFs in a same-origin iframe; every other response stays unframeable.
+        framable = request.url.path.startswith("/api/studio/") and request.query_params.get("inline") == "1"
+        resp.headers["X-Frame-Options"] = "SAMEORIGIN" if framable else "DENY"
         resp.headers["Referrer-Policy"] = "no-referrer"
-        resp.headers["Content-Security-Policy"] = "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
+        resp.headers["Content-Security-Policy"] = ("default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors "
+                                                   + ("'self'" if framable else "'none'"))
         resp.headers["Cache-Control"] = "no-store"
         return resp
 
@@ -770,7 +773,7 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
     ext_ctx = {"db": db, "vault": vault, "mail": mail, "viewer": viewer, "operator": operator, "admin": admin,
                "github": github_svc, "linkedin": linkedin_svc, "config": config, "worker": worker, "auth": auth,
                "mfa_challenge_response": mfa_challenge_response, "session_cookie": COOKIE, "mfa_cookie": MFA_COOKIE}
-    for ext in ("ext_outreach", "ext_enrich", "ext_copilot", "ext_cloud", "ext_mfa"):
+    for ext in ("ext_outreach", "ext_enrich", "ext_copilot", "ext_cloud", "ext_mfa", "ext_studio"):
         try:
             module = importlib.import_module(f".{ext}", __package__)
         except ModuleNotFoundError as exc:

@@ -5,7 +5,7 @@
 const Prefs = (() => {
   const KEY = "careeros.prefs.v1", LEGACY_THEME = "theme";
   const PAGE_IDS = ["home", "hunt", "inbox", "jobs", "pipeline", "mail", "outreach", "copilot", "status", "github", "linkedin", "profile", "prefs", "resumes",
-    "sources", "queue", "integrations", "credentials", "cloud", "ai", "data", "sql", "users", "settings", "audit", "backups", "mysettings"];
+    "sources", "queue", "integrations", "credentials", "cloud", "ai", "data", "sql", "users", "settings", "audit", "backups", "mysettings", "studio"];
   const ADMIN_PAGES = ["cloud", "ai", "data", "sql", "users", "settings", "audit", "backups"];
   // Pages hidden in Simple mode (UX only: routes and server-side role checks are unchanged).
   const ADVANCED_PAGES = ["mail", "outreach", "copilot", "status", "github", "linkedin", "integrations", "credentials", "queue", "cloud", "ai", "data", "sql", "audit", "backups"];

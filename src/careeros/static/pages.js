@@ -1,7 +1,7 @@
 "use strict";
 const NAV = [
   ["Workspace", [["home", "Command center"], ["hunt", "Job hunt"], ["inbox", "Approvals"], ["mail", "Email"], ["outreach", "Outreach"], ["copilot", "AI Copilot"], ["status", "Live status"], ["github", "GitHub"], ["linkedin", "LinkedIn"], ["jobs", "Jobs"], ["pipeline", "Pipeline"]]],
-  ["Profile", [["profile", "Profile & facts"], ["prefs", "Preferences"], ["resumes", "Resumes"], ["mysettings", "Appearance & device"]]],
+  ["Profile", [["profile", "Profile & facts"], ["prefs", "Preferences"], ["studio", "Resume Studio"], ["resumes", "Resumes"], ["mysettings", "Appearance & device"]]],
   ["Automation", [["sources", "Sources"], ["queue", "Queue & schedules"], ["integrations", "Integrations"], ["credentials", "Vault"]]],
   ["Admin", [["cloud", "Cloud"], ["ai", "AI & APIs"], ["data", "Data browser"], ["sql", "SQL console"], ["users", "Users"], ["settings", "Settings"], ["audit", "Audit log"], ["backups", "Backups"]]],
 ];
@@ -553,6 +553,7 @@ async function jobDrawer(id) {
       h("div", { class: "row", style: "margin:10px 0 16px" },
         d.application ? tag(d.application.state.replaceAll("_", " ").toLowerCase(), stateKind(d.application.state)) : h("button", { class: "btn pri", onclick: async () => { const r = await act(() => post(`/api/jobs/${id}/prepare`), "Application pack prepared"); if (r) { close(); go("inbox"); } } }, icon("bolt"), "Prepare application pack"),
         h("a", { class: "btn", href: j.url, target: "_blank", rel: "noopener noreferrer" }, icon("out"), "Open posting"),
+        h("button", { class: "btn", onclick: () => { close(); state.studioJob = { id: j.id, title: j.title, company: j.company }; go("studio"); } }, icon("studio"), "Tailor in Studio"),
         h("button", { class: "btn", onclick: async () => { const r = await act(() => post(`/api/jobs/${id}/analyze`), "AI analysis updated"); if (r) { close(); jobDrawer(id); } } }, "Analyze with AI")),
       d.analysis ? (() => { const a = d.analysis.analysis;
         return h("div", { class: "card", style: "margin-bottom:14px" }, h("div", { class: "row sp" }, h("h3", { style: "margin:0" }, "AI analysis"), h("span", { class: "mute" }, `${d.analysis.model}${d.analysis.current ? "" : " · posting changed since"}`)),
@@ -1749,7 +1750,7 @@ function resumeBuilder(facts, onSaved) {
 
 PAGES.resumes = async () => {
   const [rows, facts] = await Promise.all([api("/api/resumes"), api("/api/facts")]);
-  return h("div", {}, pageHead("Resumes", "Create a version from verified facts, or review job-tailored drafts."),
+  return h("div", {}, pageHead("Resumes", "Create a version from verified facts, or review job-tailored drafts.", h("button", { class: "btn pri", onclick: () => go("studio") }, icon("studio"), "Open Resume Studio")),
     resumeBuilder(facts, () => refresh()),
     h("div", { class: "card" }, rows.length ? table([{ label: "Title", key: "title" }, { label: "Valid", render: (r) => tag(r.valid ? "valid" : "invalid", r.valid ? "good" : "bad") }, { label: "Created", render: (r) => ago(r.created_at) },
     { label: "", render: (r) => h("button", { class: "btn sm", onclick: (e) => { e.stopPropagation(); download(`/api/resumes/${r.id}/docx`, "resume.docx"); } }, "DOCX") }],

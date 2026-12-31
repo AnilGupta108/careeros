@@ -176,6 +176,25 @@ MIGRATIONS: list[str] = [
         token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         via TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, expires_at TEXT NOT NULL);
     """,
+    """
+    CREATE TABLE studio_builds (
+        id INTEGER PRIMARY KEY, job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
+        resume_id INTEGER NOT NULL REFERENCES resume_versions(id), template TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '', company TEXT NOT NULL DEFAULT '', score REAL, report TEXT NOT NULL DEFAULT '{}',
+        version INTEGER NOT NULL DEFAULT 1, created_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE INDEX idx_studio_builds_job ON studio_builds(job_id);
+    CREATE TABLE studio_versions (
+        id INTEGER PRIMARY KEY, build_id INTEGER NOT NULL REFERENCES studio_builds(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL, resume_id INTEGER NOT NULL REFERENCES resume_versions(id), template TEXT NOT NULL,
+        score REAL, note TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL, created_at TEXT NOT NULL,
+        UNIQUE (build_id, version));
+    CREATE TABLE studio_plans (
+        username TEXT PRIMARY KEY, plan TEXT NOT NULL CHECK (plan IN ('free','pro','premium')),
+        updated_by TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE studio_usage (
+        username TEXT NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (username, day, kind));
+    """,
 ]
 
 

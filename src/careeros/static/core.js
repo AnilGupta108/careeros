@@ -46,6 +46,7 @@ const ICONS = {
   home: "M3 11l9-8 9 8v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z", ai: "M9 3h6v3H9zM5 6h14v12H5zM9 11h.01M15 11h.01M9 15h6M12 18v3", hunt: "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16zM11 7v8M7 11h8M21 21l-4.3-4.3", inbox: "M22 12h-6l-2 3h-4l-2-3H2M5 5h14l3 7v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-6z", mail: "M3 5h18v14H3zM3 6l9 7 9-7",
   jobs: "M3 7h18v13H3zM8 7V4h8v3", pipeline: "M4 4h4v16H4zM10 4h4v10h-4zM16 4h4v6h-4z", profile: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21a8 8 0 0 1 16 0",
   prefs: "M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0M14 4v4M8 10v4M16 16v4", resumes: "M6 3h9l4 4v14H6zM14 3v5h5M9 13h6M9 17h6",
+  studio: "M6 3h9l4 4v6M14 3v5h5M6 3v18h7M9 13h5M9 17h3M18 15l.9 2.1L21 18l-2.1.9L18 21l-.9-2.1L15 18l2.1-.9z",
   sources: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18", queue: "M4 6h16M4 12h16M4 18h10",
   integrations: "M9 3v6M15 3v6M6 9h12v4a6 6 0 0 1-12 0zM12 19v2", credentials: "M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4",
   data: "M4 6c0-2 4-3 8-3s8 1 8 3-4 3-8 3-8-1-8-3zM4 6v12c0 2 4 3 8 3s8-1 8-3V6", sql: "M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16",

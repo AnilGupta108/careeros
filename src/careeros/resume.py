@@ -56,6 +56,12 @@ def validate_resume(db: Database, content: dict) -> dict:
 
     summary = content.get("summary") or {}
     check_text("summary", summary.get("text", ""), summary.get("fact_ids", []))
+    for fid in content.get("contact_ids", []):
+        fact = facts.get(fid)
+        if not fact or fact["kind"] != "contact":
+            problem("contact", "bad_contact", f"{fid} is not a contact fact")
+        elif fact["status"] != "verified":
+            problem("contact", "unverified_fact", f"contact fact {fid} is not verified")
     for fid in content.get("skills", []):
         fact = facts.get(fid)
         if not fact or fact["kind"] != "skill":
@@ -63,6 +69,10 @@ def validate_resume(db: Database, content: dict) -> dict:
         elif fact["status"] != "verified":
             problem("skills", "unverified_fact", f"skill fact {fid} is not verified")
     for si, section in enumerate(content.get("sections", [])):
+        if section.get("fact_id") is not None:
+            fact = facts.get(section["fact_id"])
+            if not fact or fact["status"] != "verified":
+                problem(f"sections[{si}]", "unverified_fact", f"section fact {section['fact_id']} is not verified")
         for bi, bullet in enumerate(section.get("bullets", [])):
             check_text(f"sections[{si}].bullets[{bi}]", bullet.get("text", ""), bullet.get("fact_ids", []))
     return {"valid": not problems, "problems": problems, "validator_version": VALIDATOR_VERSION}

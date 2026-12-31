@@ -48,6 +48,16 @@ Implemented as source providers (`provider:keyword[@place]`). The initial four p
 | [Adzuna](https://developer.adzuna.com/overview) | Free `app_id` + `app_key`; free tier intended for evaluation | Search across many countries including India (`in`); descriptions are snippets. Terms permit personal job search, while use behind a login, full descriptions, or ongoing organisational use can require a commercial licence. | Follow the current [terms](https://developer.adzuna.com/docs/terms_of_service), credit/link Adzuna where listings are shown, and confirm the account plan covers the actual use. Keys are entered in Admin → AI & APIs and stored in the Vault. | IMPLEMENTED — live call with an invalid key returned 401 (request format verified); not yet run with a real key |
 | The Muse | — | Developer docs URL now redirects to the company About page | — | REJECTED — API availability not confirmed |
 
+## Resume templates and rendering (2026-12-31)
+
+Layout ideas only; no template source was copied. Licences are as stated by each repository and should be re-checked before any code is adapted.
+
+| Resource | Type / category | Verified facts | Not established yet | CareerOS use |
+|---|---|---|---|---|
+| Jake's Resume (jakegut/resume, Overleaf) | LaTeX template / resume layout | MIT license per the repository. | Not vendored; LaTeX source not used. | Layout idea only for the Resume Studio "Jake's Resume" template (centred name, ruled headings, right-aligned dates); reimplemented in reportlab. No code copied. |
+| Deedy Resume (deedy/Deedy-Resume) | LaTeX template / resume layout | Apache-2.0 license per the repository. | Not vendored; its two-column layout is intentionally not used (poor ATS parsing). | Visual idea only for the single-column "Mono Engineer" template. No code copied. |
+| reportlab | Python library / PDF generation | BSD license; pure-Python core installed from PyPI. | Non-Latin glyphs need an embedded TTF font (not done). | Renders text-based resume and cover-letter PDFs in Resume Studio. Added to `pyproject.toml`. |
+
 ## Official sources
 
 - [Greenhouse Job Board API](https://docs.greenhouse.io/job-board)

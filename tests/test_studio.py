@@ -1,0 +1,147 @@
+import io
+import zipfile
+
+import pytest
+from docx import Document
+
+from careeros import resume_render as rr
+from careeros import studio
+from careeros.studio import StudioError
+from test_core import add_job, client, db, fact  # noqa: F401  (fixtures)
+
+ADMIN = {"username": "admin", "role": "admin"}
+DESC = "We need Python, SQL, Docker, Kubernetes and AWS.\nNice to have: Rust, Go"
+
+
+def seed(db):
+    fact(db, "contact", "Name: Asha Rao")
+    fact(db, "contact", "Email: asha@example.com")
+    fact(db, "contact", "Phone: +91 98765 43210")
+    for s in ("Python", "SQL", "Docker", "Kubernetes", "FastAPI"):
+        fact(db, "skill", s)
+    fact(db, "experience", "Senior Engineer, Acme Corp (Jan 2020 - Present)",
+         "Built Python APIs with FastAPI serving 2M requests/day\nI was responsible for migrating SQL databases\n"
+         "Responsible for Docker images")
+    fact(db, "education", "B.Tech Computer Science, IIT Delhi (2014 - 2018)")
+    fact(db, "skill", "Rust", status="proposed")
+    return add_job(db, title="Senior Python Engineer", company="Acme", description=DESC)
+
+
+def test_build_uses_only_verified_facts_and_reports_gaps(db):
+    job = seed(db)
+    b = studio.build(db, ADMIN, job["id"], "jake", False)
+    text = rr.render_text(b["layout"], "jake")
+    assert "Asha Rao" in text and "Kubernetes" in text
+    assert "Rust" not in text and "AWS" not in text and "Amazon" not in text
+    gaps = [s for s in b["suggestions"] if s["kind"] == "gap"]
+    assert gaps and all(not s["applicable"] for s in gaps)
+    assert {m["display"] for m in b["report"]["missing"]} >= {"Rust"}
+    assert 0 < b["score"] <= 100 and b["report"]["approximate"] is True
+
+
+def test_apply_suggestions_rewrites_weak_bullets_and_versions(db):
+    job = seed(db)
+    b = studio.build(db, ADMIN, job["id"], "jake", False)
+    ids = [s["id"] for s in b["suggestions"] if s["applicable"]]
+    r = studio.apply(db, ADMIN, b["id"], ids)
+    bullets = [x["text"] for s in r["build"]["content"]["sections"] for x in s["bullets"]]
+    assert "Migrated SQL databases" in bullets and "Owned Docker images" in bullets
+    assert r["after"] >= r["before"] and r["build"]["version"] == 2
+    assert any(d["op"] == "+" for d in r["diff"])
+    reverted = studio.revert(db, ADMIN, b["id"], 1)
+    assert reverted["version"] == 3
+    assert "I was responsible for migrating SQL databases" in [x["text"] for s in reverted["content"]["sections"] for x in s["bullets"]]
+
+
+def test_edit_rejects_invented_numbers_and_skills(db):
+    job = seed(db)
+    b = studio.build(db, ADMIN, job["id"], "jake", False)
+    exp = next(i for i, s in enumerate(b["content"]["sections"]) if s["kind"] == "experience")
+    for bad in ("Cut AWS costs by 95%", "Built Rust services"):
+        with pytest.raises(StudioError) as e:
+            studio.edit(db, ADMIN, b["id"], {"sections": [{"src": exp, "bullets": [{"src": None, "text": bad}]}]})
+        assert e.value.status == 422
+    ok = studio.edit(db, ADMIN, b["id"], {"sections": [{"src": exp, "bullets": [{"src": 0, "text": "Shipped Python APIs with FastAPI serving 2M requests/day"}]}]})
+    assert ok["build"]["version"] == 2
+
+
+def test_propose_fact_creates_unverified_fact_only(db):
+    job = seed(db)
+    r = studio.propose_fact(db, "AWS", job["id"], "admin")
+    assert r == {"id": r["id"], "status": "proposed", "created": True}
+    assert db.one("SELECT status FROM candidate_facts WHERE id=?", (r["id"],))["status"] == "proposed"
+    assert studio.propose_fact(db, "aws", job["id"], "admin")["created"] is False
+
+
+def test_pdf_is_text_based_and_parses_cleanly_for_every_template(db):
+    job = seed(db)
+    b = studio.build(db, ADMIN, job["id"], "jake", False)
+    for tid in rr.TEMPLATES:
+        data, media, name = studio.render_file(db, ADMIN, b["id"], "pdf", tid)
+        assert data.startswith(b"%PDF") and media == "application/pdf" and name == "Asha_Rao_Acme.pdf"
+        text, pages = rr.pdf_text(data)
+        lines = text.splitlines()
+        assert lines[0].strip() == "Asha Rao" and pages == 1
+        assert "\x7f" not in text and "( )" not in text and "Kubernetes" in text
+    view = studio.recruiter(db, ADMIN, b["id"], None)
+    assert view["fields"]["email"] == "asha@example.com" and view["fields"]["phone"].startswith("+91")
+
+
+def test_docx_and_bundle_round_trip(db):
+    job = seed(db)
+    b = studio.build(db, ADMIN, job["id"], "modern", False)
+    data, _, name = studio.render_file(db, ADMIN, b["id"], "docx", None)
+    assert name.endswith(".docx") and "Kubernetes" in "\n".join(p.text for p in Document(io.BytesIO(data)).paragraphs)
+    blob, zname = studio.bundle(db, ADMIN, b["id"])
+    names = zipfile.ZipFile(io.BytesIO(blob)).namelist()
+    assert zname == "Asha_Rao_Acme.zip" and {"Asha_Rao_Acme.pdf", "Asha_Rao_Acme.docx", "Asha_Rao_Acme_ATS_parsed_text.txt"} <= set(names)
+
+
+def test_safe_filename():
+    assert rr.safe_filename("Asha Rao", "Acme, Inc. / India") == "Asha_Rao_Acme_Inc_India"
+    assert rr.safe_filename("", "") and "/" not in rr.safe_filename("a/b", "c\\d")
+
+
+def test_free_plan_limits_and_locks(db):
+    job = seed(db)
+    db.execute("INSERT INTO users (username, password_hash, role, created_at) VALUES ('fiona','x','operator','x')")
+    user = {"username": "fiona", "role": "operator"}
+    assert studio.plan_name(db, user) == "free"
+    with pytest.raises(StudioError) as e:
+        studio.build(db, user, job["id"], "mono", False)
+    assert e.value.status == 402
+    b = studio.build(db, user, job["id"], "jake", False)
+    ids = [s["id"] for s in b["suggestions"] if s["applicable"]]
+    assert len(ids) >= 2
+    with pytest.raises(StudioError) as e:
+        studio.apply(db, user, b["id"], ids)
+    assert e.value.status == 402
+    assert studio.apply(db, user, b["id"], ids[:1])["build"]["version"] == 2
+    with pytest.raises(StudioError) as e:
+        studio.compare(db, user, b["id"], 1, 2)
+    assert e.value.status == 402
+    studio.build(db, user, job["id"], "jake", False)
+    studio.build(db, user, job["id"], "jake", False)
+    with pytest.raises(StudioError) as e:
+        studio.build(db, user, job["id"], "jake", False)
+    assert e.value.status == 429
+
+
+def test_studio_http_routes_and_inline_pdf_framing(client):
+    d = client.app.state.db
+    job = seed(d)
+    r = client.post("/api/studio/build", json={"job_id": job["id"], "template": "jake"})
+    assert r.status_code == 200, r.text
+    bid = r.json()["id"]
+    pdf = client.get(f"/api/studio/builds/{bid}/file/pdf?inline=1")
+    assert pdf.status_code == 200 and pdf.content.startswith(b"%PDF")
+    assert pdf.headers["content-disposition"].startswith("inline") and pdf.headers["x-frame-options"] == "SAMEORIGIN"
+    assert "frame-ancestors 'self'" in pdf.headers["content-security-policy"]
+    att = client.get(f"/api/studio/builds/{bid}/file/docx")
+    assert att.headers["content-disposition"].startswith("attachment") and att.headers["x-frame-options"] == "DENY"
+    assert client.get("/api/health").headers["x-frame-options"] == "DENY"
+    assert client.post(f"/api/studio/builds/{bid}/apply", json={"suggestion_ids": ["nope"]}).status_code == 409
+    assert client.get("/api/studio/builds").json()[0]["id"] == bid
+    assert client.put("/api/studio/plan", json={"username": "admin", "plan": "free"}).json()["plan"] == "free"
+    assert client.post("/api/studio/build", json={"job_id": job["id"], "template": "executive"}).status_code == 402
+    assert client.get("/api/studio/templates/jake/sample.pdf").content.startswith(b"%PDF")

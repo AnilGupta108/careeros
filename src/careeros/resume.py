@@ -16,13 +16,14 @@ def _numbers(text: str) -> set[str]:
     return {n.replace(",", "") for n in NUM_RE.findall(text or "")}
 
 
-def validate_resume(db: Database, content: dict) -> dict:
+def validate_resume(db: Database, content: dict, projected_facts: list[dict] | None = None) -> dict:
     """Every claim must cite verified facts; numbers and known skill terms in text must be grounded in the cited facts.
 
     Structure: {"headline": str, "headline_fact_ids": [fact_id], "summary": {"text", "fact_ids"}, "skills": [fact_id],
                 "sections": [{"title", "bullets": [{"text", "fact_ids": []}]}]}
     """
     facts = {f["id"]: f for f in db.query("SELECT * FROM candidate_facts WHERE owner_id=current_owner()")}
+    facts.update({f["id"]: f for f in (projected_facts or [])})
     vocab = {canon(f["subject"]) for f in facts.values() if f["kind"] == "skill"} | set(ALIASES) | set(SKILL_VOCAB)
     problems: list[dict] = []
 

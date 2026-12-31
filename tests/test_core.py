@@ -4,14 +4,14 @@ import sqlite3
 import pytest
 from fastapi.testclient import TestClient
 
-from careeros import tenancy
+from careeros import ats, tenancy
 from careeros.api.app import create_app
 from careeros.applications import TransitionError, create_application, transition
 from careeros.config import Config
 from careeros.db import MIGRATIONS, Database, connect, migrate
 from careeros.discovery.adapters import detect_provider, parse_ashby, parse_greenhouse, parse_lever, parse_smartrecruiters
 from careeros.discovery.ingest import upsert_jobs
-from careeros.matching import mentions, score_job
+from careeros.matching import job_terms, mentions, score_job
 from careeros.resume import validate_resume
 from careeros.security import Auth, hash_password, verify_password
 from careeros.util import html_to_text, injection_flags
@@ -167,6 +167,21 @@ def test_word_boundary_skill_matching():
     assert not mentions("We use JavaScript daily", "java")
     assert mentions("Experience with Postgres", "PostgreSQL")
     assert mentions("C# and .NET", "c#")
+
+
+def test_contextual_go_and_rest_skill_extraction(db):
+    positive = "Skills: Python, Go, SQL, REST APIs\nExperience with Go and RESTful services."
+    terms = job_terms(positive)
+    assert {"python", "go", "sql", "rest"} <= set(terms)
+    assert mentions("Go (Golang)", "go")
+    assert mentions("Experience with Go", "go")
+    assert mentions("RESTful APIs", "rest")
+    job = add_job(db, title="Backend Engineer", description="Skills: Python, Go, REST APIs")
+    assert {"go", "rest"} <= set(ats.job_keywords(db, job)["required"])
+
+    ordinary = "Please go to the office; let's go. The rest of the work follows; rest assured."
+    assert "go" not in job_terms(ordinary) and "rest" not in job_terms(ordinary)
+    assert not mentions(ordinary, "go") and not mentions(ordinary, "rest")
 
 
 def test_scoring_gates_and_unknowns():

@@ -11,7 +11,7 @@ from .fx import convert, get_rates
 from .util import now_iso
 from . import tenancy
 
-FORMULA_VERSION = "3"
+FORMULA_VERSION = "4"
 
 ALIASES: dict[str, list[str]] = {
     "javascript": ["js", "ecmascript"], "typescript": ["ts"], "python": ["py"], "golang": ["go lang"],
@@ -21,7 +21,7 @@ ALIASES: dict[str, list[str]] = {
 }
 LEVEL_CREDIT = {"listed": 0.3, "project": 0.5, "role": 0.8, "production": 1.0}
 DISPLAY = {
-    "sql": "SQL", "css": "CSS", "html": "HTML", "nlp": "NLP", "llm": "LLM", "etl": "ETL", "sre": "SRE", "seo": "SEO",
+    "sql": "SQL", "go": "Go", "rest": "REST", "css": "CSS", "html": "HTML", "nlp": "NLP", "llm": "LLM", "etl": "ETL", "sre": "SRE", "seo": "SEO",
     "sso": "SSO", "tdd": "TDD", "ios": "iOS", "sap": "SAP", "ci/cd": "CI/CD", "grpc": "gRPC", "graphql": "GraphQL",
     "fastapi": "FastAPI", "postgresql": "PostgreSQL", "mysql": "MySQL", "mongodb": "MongoDB", "javascript": "JavaScript",
     "typescript": "TypeScript", "node.js": "Node.js", "next.js": "Next.js", "pytorch": "PyTorch", "tensorflow": "TensorFlow",
@@ -56,7 +56,12 @@ SKILL_VOCAB = [
 
 def job_terms(text: str) -> list[str]:
     lowered = (text or "").lower()
-    return [t for t in SKILL_VOCAB if _mentions(text, lowered, t)]
+    terms = [t for t in SKILL_VOCAB if t not in ("golang",) and _mentions(text, lowered, t)]
+    if _go_mention(text):
+        terms.append("go")
+    if _rest_mention(text):
+        terms.append("rest")
+    return terms
 
 
 DEFAULT_WEIGHTS = {"skills": 55, "title": 20, "location": 15, "salary": 10, "experience": 15, "freshness": 5, "timezone": 5}
@@ -148,6 +153,62 @@ def canon(term: str) -> str:
     return CANON.get(t, t)
 
 
+_GO_TOKEN = re.compile(r"(?<![A-Za-z0-9+#])go(?![A-Za-z0-9+#])", re.I)
+_REST_TOKEN = re.compile(r"(?<![A-Za-z0-9+#])rest(?![A-Za-z0-9+#])", re.I)
+_SKILL_LIST_LABEL = re.compile(r"^\s*(?:technical\s+)?(?:skills?|languages?|technology|tech\s+stack|tooling)\s*:", re.I)
+_GO_EXPERIENCE = re.compile(r"\b(?:experience|experienced|proficien(?:t|cy)|expertise|knowledge|worked|working|work|built|building|developed|developing|programming|using)(?:\s+(?:with|in|on|using))?\s+(?:the\s+)?go\b(?![-\w])", re.I)
+_REST_EXPERIENCE = re.compile(r"\b(?:experience|experienced|proficien(?:t|cy)|expertise|knowledge|worked|working|work|built|building|developed|developing|using)(?:\s+(?:with|in|on|using))?\s+rest\b(?![-\w])", re.I)
+
+
+def _line_skill_list(text: str, match: re.Match, term: str) -> bool:
+    start = max(text.rfind("\n", 0, match.start()), text.rfind("\r", 0, match.start())) + 1
+    end = min([i for i in (text.find("\n", match.end()), text.find("\r", match.end())) if i >= 0] or [len(text)])
+    line = text[start:end]
+    previous = text[:start].rstrip().splitlines()
+    previous = previous[-1] if previous else ""
+    parts = re.split(r"[,;|/]", line)
+    selected = next((part.strip() for part in parts if re.search(r"(?<![A-Za-z0-9+#])" + re.escape(term) + r"(?![A-Za-z0-9+#])", part, re.I)), "")
+    if not selected:
+        return False
+    stripped = re.sub(r"^\s*(?:technical\s+)?(?:skills?|languages?|technology|tech\s+stack|tooling)\s*:\s*", "", line, flags=re.I)
+    pieces = [part.strip() for part in re.split(r"[,;|/]", stripped) if part.strip()]
+    selected_item = next((part for part in pieces if re.search(r"(?<![A-Za-z0-9+#])" + re.escape(term) + r"(?![A-Za-z0-9+#])", part, re.I)), "")
+    if not re.fullmatch(r"\s*" + re.escape(term) + r"\s*", selected_item, re.I):
+        return False
+    if _SKILL_LIST_LABEL.match(line):
+        return True
+    if (re.fullmatch(r"\s*" + re.escape(term) + r"\s*", line, re.I)
+            and re.fullmatch(r"\s*(?:technical\s+)?(?:skills?|languages?|technology|tech\s+stack|tooling)\s*:?\s*", previous, re.I)):
+        return True
+    return len(pieces) > 1 and any(_mentions(piece, piece.lower(), candidate) for piece in pieces if piece.lower() != term.lower()
+                                   for candidate in SKILL_VOCAB if candidate not in ("golang",))
+
+
+def _go_mention(text: str) -> bool:
+    text = text or ""
+    lowered = text.lower()
+    if re.search(r"\bgolang\b|\bgo\s+lang(?:uage)?\b|\bgo\s*\(\s*golang\s*\)", lowered):
+        return True
+    if _GO_EXPERIENCE.search(text) or re.search(r"\bgo\s+(?:language|programming|developer|engineer|services|backend)\b", text, re.I):
+        return True
+    return any(_line_skill_list(text, m, "go") for m in _GO_TOKEN.finditer(text))
+
+
+def _rest_mention(text: str) -> bool:
+    text = text or ""
+    if re.search(r"\brestful\b|\brest\s+apis?\b", text, re.I):
+        return True
+    if _REST_EXPERIENCE.search(text):
+        return True
+    for match in _REST_TOKEN.finditer(text):
+        after = text[match.end():]
+        if re.match(r"\s+(?:of|assured)\b", after, re.I):
+            continue
+        if match.group(0).isupper() or _line_skill_list(text, match, "rest"):
+            return True
+    return False
+
+
 @lru_cache(maxsize=512)
 def _term_re(term: str) -> re.Pattern:
     # The left-boundary check is done in _mentions: a leading lookbehind would stop the regex engine from
@@ -169,6 +230,10 @@ def mentions(text: str, term: str) -> bool:
 
 def _mentions(text: str, lowered: str, term: str) -> bool:
     canonical = canon(term)
+    if canonical == "go":
+        return _go_mention(text)
+    if canonical == "rest":
+        return _rest_mention(text)
     forms = {canonical, *ALIASES.get(canonical, [])}
     # Substring pre-check skips the (much slower) boundary regex for the common case where the term is absent.
     return any(f in lowered and _bounded(text, f) for f in forms)

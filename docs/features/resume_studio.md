@@ -20,7 +20,7 @@ Every change, including one-click suggestions, is re-validated against the facts
 | # | Feature | Plan |
 |---|---|---|
 | 1 | Auto-build from verified facts, ranked by posting keywords (skills, experience bullets, projects, education) | all |
-| 2 | ATS match score with six weighted components and bands | all |
+| 2 | ATS match score with seven weighted components and bands | all |
 | 3 | Keyword chips: found in parsed PDF / missing required / missing nice-to-have | all |
 | 4 | Suggestions with predicted impact: lead skills with posting keywords, add a verified skill or experience line that covers a keyword, mirror the job title in the summary, action-verb openers, remove first-person pronouns, reorder bullets, remove duplicates, add missing verified contacts or education, trim or switch to Compact to fit one page; wording issues such as clichés are flagged for manual editing | all (free sees 3) |
 | 5 | **Apply** one suggestion in one click; the resume is rewritten, re-validated, re-scored and saved as a new version | all |
@@ -41,7 +41,7 @@ Every change, including one-click suggestions, is re-validated against the facts
 | 20 | All resumes: search, preview, download, duplicate, delete | all |
 | 21 | Score any resume: paste text, score against a job or structure only | all |
 | 22 | Keyboard: P PDF, L page, R recruiter, E edit, V versions, A apply first suggestion | all |
-| 23 | **Fix everything → 90+**: applies every safe suggestion in repeated rounds (never lowers the score), shows now / safe-only / estimated scores, and lets you tick missing posting skills you really have. Ticked skills need an attestation and are saved as verified facts with `resume-studio-confirmation` evidence under your name; unticked gaps are never added. One new version, undoable. | Pro+ |
+| 23 | **Fix everything → 90+**: applies every safe suggestion in repeated rounds (never lowers the score), shows now / the verified ceiling after safe fixes / conditional score if missing skills are confirmed, and lets you tick missing posting skills you really have. Ticked skills need an attestation and are saved as verified facts with `resume-studio-confirmation` evidence under your name; unticked gaps are never added. One new version, undoable. | Pro+ |
 
 ## Templates
 
@@ -67,7 +67,7 @@ Plans are enforced on the server per user per day. **There is no billing**: an a
 | Builds per day | 3 | 25 | 200 |
 | Edits and applies per day | 10 | 200 | 1000 |
 | Templates | 2 | 4 | 6 |
-| Suggestions shown | 3 | all | all |
+| Suggestions shown | 3 safe suggestions plus all gaps | all | all |
 | Multi-apply, AI polish, bulk build | – | yes | yes |
 | Compare versions, keyword heatmap, cover letter PDF | – | – | yes |
 
@@ -77,14 +77,15 @@ Locked features return 402; daily limits return 429.
 
 | Component | Weight | Measures |
 |---|---|---|
-| Keyword match | 40% | Required (1.0) and nice-to-have (0.5) posting terms found in the text re-extracted from the PDF |
-| Skills coverage | 15% | Required terms present in the Skills section |
-| Job title match | 15% | Title in summary (100), in a role title (75), or partial word overlap |
-| Sections | 15% | Contact, summary, skills, experience, education |
+| Keyword match | 36% | Required (1.0) and nice-to-have (0.5) posting terms found in the text re-extracted from the PDF |
+| Skills coverage | 13% | Required terms present in the Skills section |
+| Job title match | 13% | Title in summary (100), in a role title (75), or partial word overlap |
+| Sections | 13% | Contact, summary, skills, experience, education |
 | Dates | 5% | Experience entries with dates |
 | Parse integrity | 10% | PDF and DOCX round-trip keep headings, contacts and keywords |
+| Content depth | 10% | Words in the parsed resume text, up to 360 words |
 
-Components that cannot be scored are left out of the denominator. Bands: ≥90 excellent, ≥75 good, ≥60 fair.
+Components that cannot be scored are left out of the denominator. Bands: ≥90 excellent, ≥75 good, ≥60 fair. Safe-fix estimates use the full score, including PDF/DOCX parse integrity and content depth. Fix everything reports a **verified ceiling** after safe fixes using current verified facts. Missing skills have separate **conditional** projections; they remain gaps and are never added unless the user explicitly confirms them with the required attestation.
 
 ## API
 

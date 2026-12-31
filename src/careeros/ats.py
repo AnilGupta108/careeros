@@ -206,8 +206,9 @@ def _checks(layout: dict, text: str, pages: int | None, kw: dict) -> tuple[list[
     return checks, stats
 
 
-def score(db: Database, job: dict | None, content: dict, tid: str | None = None, fast: bool = False) -> dict:
-    layout = rr.build_layout(db, content)
+def score(db: Database, job: dict | None, content: dict, tid: str | None = None, fast: bool = False,
+          layout_override: dict | None = None) -> dict:
+    layout = layout_override if layout_override is not None else rr.build_layout(db, content)
     kw = job_keywords(db, job)
     pages = None
     if fast:

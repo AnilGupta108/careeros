@@ -305,15 +305,16 @@ def _long_summary(db: Database, job: dict | None, content: dict, facts: list[dic
     return candidate if validate_resume(db, {"summary": candidate})["valid"] else None
 
 
-def _grounded(db: Database, bullet: dict) -> bool:
-    return validate_resume(db, {"sections": [{"title": "x", "bullets": [bullet]}]})["valid"]
+def _grounded(db: Database, bullet: dict, projected_facts: list[dict] | None = None) -> bool:
+    return validate_resume(db, {"sections": [{"title": "x", "bullets": [bullet]}]}, projected_facts)["valid"]
 
 
 def _join(names: list[str]) -> str:
     return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
 
 
-def elaborate(db: Database, content: dict, job: dict | None, facts: list[dict], kw: dict, enough) -> list[str]:
+def elaborate(db: Database, content: dict, job: dict | None, facts: list[dict], kw: dict, enough,
+              projected_facts: list[dict] | None = None) -> list[str]:
     """Last resort when every verified bullet is already used: restate verified facts in complete sentences (role scope,
     tools per role, a skills line, fit with the posting). Every sentence cites the facts it came from and must pass
     the same grounding check as hand-written bullets, so no number or skill is ever introduced."""
@@ -327,7 +328,7 @@ def elaborate(db: Database, content: dict, job: dict | None, facts: list[dict], 
 
     def push(section: dict, text: str, ids: list[int]) -> bool:
         bullet = {"text": text, "fact_ids": list(dict.fromkeys(ids))}
-        if _bullet_key(text) in {_bullet_key(b["text"]) for b in section["bullets"]} or not _grounded(db, bullet):
+        if _bullet_key(text) in {_bullet_key(b["text"]) for b in section["bullets"]} or not _grounded(db, bullet, projected_facts):
             return False
         section["bullets"].append(bullet)
         notes.append("Wrote a verified sentence")
@@ -385,7 +386,8 @@ def elaborate(db: Database, content: dict, job: dict | None, facts: list[dict], 
     return notes
 
 
-def expand_content(db: Database, content: dict, job: dict | None, facts: list[dict], kw: dict, target: int = TARGET_WORDS) -> list[str]:
+def expand_content(db: Database, content: dict, job: dict | None, facts: list[dict], kw: dict, target: int = TARGET_WORDS,
+                   projected_facts: list[dict] | None = None) -> list[str]:
     """Grow a thin resume toward `target` words using ONLY verified facts: unused bullets, further roles and projects,
     education, remaining skills, then a fuller summary. Stops as soon as the target is met; never invents text."""
     notes: list[str] = []
@@ -453,7 +455,7 @@ def expand_content(db: Database, content: dict, job: dict | None, facts: list[di
             return notes
     if fill(8):
         return notes
-    notes += elaborate(db, content, job, facts, kw, enough)
+    notes += elaborate(db, content, job, facts, kw, enough, projected_facts)
     if enough():
         return notes
     summary = _long_summary(db, job, content, facts, kw)
@@ -495,8 +497,9 @@ def _bullet_order_ok(section: dict, kw: dict) -> bool:
     return scores == sorted(scores, reverse=True)
 
 
-def build_suggestions(db: Database, job: dict | None, content: dict, report: dict, tid: str, session: dict | None = None) -> list[dict]:
-    facts = _verified(db)
+def build_suggestions(db: Database, job: dict | None, content: dict, report: dict, tid: str, session: dict | None = None,
+                      estimate: bool = True, projected_facts: list[dict] | None = None) -> list[dict]:
+    facts = _verified(db) + (projected_facts or [])
     by_id = {f["id"]: f for f in facts}
     kw = report.get("keywords") or ats.job_keywords(db, job)
     out: list[dict] = []
@@ -504,7 +507,9 @@ def build_suggestions(db: Database, job: dict | None, content: dict, report: dic
     def add(kind: str, sid: str, title: str, detail: str, patch: dict | None, applicable: bool = True,
             needs_confirmation: bool = False, term: str = "") -> None:
         out.append({"id": sid, "kind": kind, "title": title, "detail": detail, "patch": patch, "applicable": applicable,
-                    "needs_confirmation": needs_confirmation, "term": term, "impact": None, "locked": False})
+                    "needs_confirmation": needs_confirmation, "term": term, "impact": None, "projected_after": None,
+                    "impact_basis": "full_score", "group": "confirm" if kind == "gap" else "polish" if patch else "manual",
+                    "locked": False})
 
     skills = [by_id[i] for i in content.get("skills", []) if i in by_id]
     desired = [f["id"] for f in _skill_order(skills, kw)]
@@ -527,9 +532,9 @@ def build_suggestions(db: Database, job: dict | None, content: dict, report: dic
         else:
             pending = db.one("SELECT id FROM candidate_facts WHERE owner_id=current_owner() AND kind='skill' AND status='proposed' AND lower(subject)=?", (term.lower(),))
             add("gap", _sid("gap", term), f"{m['display']} is not in your verified facts",
-                ("You proposed this skill already. Verify it in Profile & facts if it is true, then rebuild."
-                 if pending else "We won't add skills you haven't confirmed. If you really have it, add it as a fact to verify."),
-                None, applicable=False, needs_confirmation=not pending, term=term)
+                ("You proposed this skill already. If it is true, confirm it in Fix everything with the required attestation; otherwise verify it in Profile & facts."
+                 if pending else "We won't add skills you haven't confirmed. If you really have it, confirm it in Fix everything with the required attestation."),
+                None, applicable=False, needs_confirmation=True, term=term)
 
     title_comp = next((c["score"] for c in report.get("components", []) if c["id"] == "title_match"), None)
     if job and title_comp is not None and title_comp < 100:
@@ -615,35 +620,75 @@ def build_suggestions(db: Database, job: dict | None, content: dict, report: dic
             add("manual", _sid("manual", c["id"], c["label"]), c["label"], "Reword these in the editor; meaning changes need your judgement.",
                 None, applicable=False)
 
-    _estimate(db, job, content, tid, out)
+    if estimate:
+        _estimate(db, job, content, tid, out)
     order = {"keyword": 0, "title": 1, "expand": 2, "order": 2, "verb": 3, "contact": 4, "section": 5, "fit": 6, "pronoun": 7,
              "clean": 8, "gap": 9, "manual": 10}
-    out.sort(key=lambda s: (not s["applicable"], -(s["impact"] or 0), order.get(s["kind"], 11)))
+    group_order = {"improve": 0, "confirm": 1, "polish": 2, "manual": 3}
+    out.sort(key=lambda s: (group_order.get(s["group"], 4), -(s["impact"] or 0), order.get(s["kind"], 11)))
     if session is not None:
         limit = PLANS[plan_name(db, session)]["suggestions"]
         if limit is not None:
-            for s in out[limit:]:
-                s.update({"locked": True, "patch": None, "detail": "Upgrade to Pro to see and apply this suggestion."})
+            shown = 0
+            for s in out:
+                if s["kind"] == "gap":
+                    continue
+                if shown < limit:
+                    shown += 1
+                else:
+                    s.update({"locked": True, "patch": None, "detail": "Upgrade to Pro to see and apply this suggestion."})
     return out
 
 
+def _projected_layout(db: Database, content: dict, terms: list[str]) -> dict:
+    layout = rr.build_layout(db, content)
+    skills = list(layout.get("skills", []))
+    for term in terms:
+        if term and not any(mentions(skill, term) or mentions(term, skill) for skill in skills):
+            skills.append(display(term))
+    layout["skills"] = skills
+    return layout
+
+
+def _estimate_gaps(db: Database, job: dict | None, content: dict, tid: str, base_score: float | None,
+                   gaps: list[dict]) -> None:
+    for gap in gaps:
+        projected = ats.score(db, job, content, tid,
+                              layout_override=_projected_layout(db, content, [gap["term"]]))["score"]
+        gap.update({"impact": round(projected - base_score, 1) if projected is not None and base_score is not None else None,
+                    "projected_after": projected, "impact_basis": "attested_projection"})
+
+
 def _estimate(db: Database, job: dict | None, content: dict, tid: str, suggestions: list[dict]) -> None:
-    base = ats.score(db, job, content, tid, fast=True)["score"] or 0
+    baseline = ats.score(db, job, content, tid)
+    base = baseline["score"]
     for s in suggestions:
-        if not s["applicable"] or not s["patch"] or s["patch"]["op"] == "set_template":
+        if s["kind"] == "gap":
+            _estimate_gaps(db, job, content, tid, base, [s])
+            s["group"] = "confirm"
+            continue
+        patch = s.get("patch")
+        if not s["applicable"] or not patch:
+            s["group"] = "manual"
             continue
         try:
-            patched, _ = apply_patch(db, content, s["patch"], tid)
-            new = ats.score(db, job, patched, tid, fast=True)["score"] or 0
-            s["impact"] = round(new - base, 1)
+            patched, patched_tid = apply_patch(db, content, patch, tid)
+            new = ats.score(db, job, patched, patched_tid)["score"]
+            s["impact"] = round(new - base, 1) if new is not None and base is not None else None
+            s["projected_after"] = new
+            s["impact_basis"] = "full_score"
+            s["group"] = "improve" if s["impact"] is not None and s["impact"] > 0 else "polish"
         except StudioError:
             s["applicable"] = False
+            s["group"] = "manual"
 
 
-def apply_patch(db: Database, content: dict, patch: dict, tid: str) -> tuple[dict, str]:
+def apply_patch(db: Database, content: dict, patch: dict, tid: str,
+                projected_facts: list[dict] | None = None) -> tuple[dict, str]:
     c = copy.deepcopy(content)
     op = patch.get("op")
     facts = {f["id"]: f for f in _verified(db)}
+    facts.update({f["id"]: f for f in (projected_facts or [])})
     if op == "set_skills":
         c["skills"] = [i for i in patch["skills"] if i in facts]
     elif op == "add_skill":
@@ -688,7 +733,7 @@ def apply_patch(db: Database, content: dict, patch: dict, tid: str) -> tuple[dic
     elif op == "expand_content":
         stub = {"title": patch.get("job_title", ""), "id": None}
         expand_content(db, c, stub if stub["title"] else None, list(facts.values()), patch.get("kw") or {"required": [], "nice": []},
-                       int(patch.get("target") or TARGET_WORDS))
+                       int(patch.get("target") or TARGET_WORDS), projected_facts=projected_facts)
     elif op == "reorder_bullets":
         job_kw = patch.get("kw") or {"required": [], "nice": []}
         for s in c.get("sections", []):
@@ -918,31 +963,48 @@ MAX_ROUNDS = 6
 
 
 def _gaps(report: dict) -> list[dict]:
-    return [{"term": m["term"], "display": m["display"], "required": bool(m["required"])} for m in report.get("missing", [])]
+    return [{"term": m["term"], "display": m["display"], "required": bool(m["required"]),
+             "applicable": False, "needs_confirmation": True} for m in report.get("missing", [])]
 
 
-def _projected_with_gaps(report: dict) -> float | None:
-    """Score estimate if every missing keyword were a confirmed skill on the Skills line; other components unchanged."""
-    comps = {c["id"]: c["score"] for c in report.get("components", [])}
-    if not report.get("missing") or comps.get("keyword_match") is None:
+def _projected_with_gaps(db: Database, session: dict, job: dict | None, content: dict, tid: str, report: dict) -> float | None:
+    """Full-score projection after in-memory gap confirmation and any newly worthwhile safe fixes."""
+    terms = [m["term"] for m in report.get("missing", [])]
+    if not terms:
         return report.get("score")
-    req = len((report.get("keywords") or {}).get("required") or [])
-    comps["keyword_match"] = 100.0
-    if req and comps.get("skills_coverage") is not None:
-        missing_req = sum(1 for m in report["missing"] if m["required"])
-        comps["skills_coverage"] = min(100.0, comps["skills_coverage"] + 100.0 * missing_req / req)
-    scored = {k: v for k, v in comps.items() if v is not None and k in ats.WEIGHTS}
-    denom = sum(ats.WEIGHTS[k] for k in scored)
-    return round(sum(ats.WEIGHTS[k] * v for k, v in scored.items()) / denom, 1) if denom else None
+    projected = ats.score(db, job, content, tid, layout_override=_projected_layout(db, content, terms))
+    projected["missing"] = report.get("missing", [])
+    result = _optimise(db, session, job, content, tid, projected, projection_terms=terms)
+    return result["report"].get("score")
 
 
-def _optimise(db: Database, session: dict, job: dict | None, content: dict, tid: str, report: dict) -> dict:
+def _optimise(db: Database, session: dict, job: dict | None, content: dict, tid: str, report: dict,
+              projection_terms: list[str] | None = None) -> dict:
     """Apply every safe suggestion, re-score, and repeat until nothing improves. Never returns a lower score."""
+    projection_terms = projection_terms or []
+    projected_facts = [{"id": -(index + 1), "kind": "skill", "subject": display(term), "body": "", "level": "listed", "status": "verified", "start_date": None, "end_date": None}
+                       for index, term in enumerate(projection_terms)]
+    base_skills = rr.build_layout(db, content).get("skills", [])
+    projected_words = sum(len(display(term).split()) for term in projection_terms
+                          if not any(mentions(skill, term) or mentions(term, skill) for skill in base_skills))
+
+    def current_report(current_content: dict, current_tid: str) -> dict:
+        if projection_terms:
+            return ats.score(db, job, current_content, current_tid,
+                             layout_override=_projected_layout(db, current_content, projection_terms))
+        return ats.score(db, job, current_content, current_tid)
+
+    if projection_terms:
+        missing = report.get("missing", [])
+        report = current_report(content, tid)
+        report["missing"] = missing
     best = {"content": content, "tid": tid, "report": report, "applied": []}
     current, cur_tid, cur_report, applied, rounds = content, tid, report, [], 0
     for rounds in range(1, MAX_ROUNDS + 1):
         changed = False
-        for s in build_suggestions(db, job, current, cur_report, cur_tid, None):
+        suggestions = build_suggestions(db, job, current, cur_report, cur_tid, None, estimate=False,
+                                         projected_facts=projected_facts)
+        for s in suggestions:
             patch = s["patch"]
             if not s["applicable"] or not patch:
                 continue
@@ -950,8 +1012,10 @@ def _optimise(db: Database, session: dict, job: dict | None, content: dict, tid:
                 continue
             if patch["op"] == "expand_content" and patch.get("target", 0) > TARGET_WORDS:
                 continue  # longer tiers are the user's choice, not part of one-click optimise
+            if projection_terms and patch["op"] == "expand_content" and projected_words:
+                patch = {**patch, "target": max(1, int(patch.get("target") or TARGET_WORDS) - projected_words)}
             try:
-                nxt, nxt_tid = apply_patch(db, current, patch, cur_tid)
+                nxt, nxt_tid = apply_patch(db, current, patch, cur_tid, projected_facts=projected_facts)
             except StudioError:
                 continue
             if nxt != current or nxt_tid != cur_tid:
@@ -959,7 +1023,7 @@ def _optimise(db: Database, session: dict, job: dict | None, content: dict, tid:
                 applied.append(s["title"])
         if not changed:
             break
-        cur_report = ats.score(db, job, current, cur_tid)
+        cur_report = current_report(current, cur_tid)
         if (cur_report["score"] or 0) >= (best["report"].get("score") or 0):
             best = {"content": current, "tid": cur_tid, "report": cur_report, "applied": list(applied)}
     return {**best, "rounds": rounds}
@@ -998,11 +1062,13 @@ def optimise_preview(db: Database, session: dict, build_id: int) -> dict:
     result = _optimise(db, session, job, content, b["template"], report)
     projected = result["report"].get("score") or 0
     gaps = _gaps(result["report"])
+    _estimate_gaps(db, job, result["content"], result["tid"], result["report"].get("score"), gaps)
     pending = {r["s"] for r in db.query("SELECT lower(subject) s FROM candidate_facts WHERE owner_id=current_owner() AND kind='skill' AND status IN ('proposed','rejected')")}
     for g in gaps:
         g["proposed"] = g["term"].lower() in pending or g["display"].lower() in pending
-    return {"before": b["score"], "projected": projected, "target": TARGET, "target_met": projected >= TARGET,
-            "with_gaps": _projected_with_gaps(result["report"]),
+    return {"before": b["score"], "projected": projected, "verified_ceiling": projected,
+            "ceiling_basis": "safe_fixes_with_current_verified_facts", "target": TARGET, "target_met": projected >= TARGET,
+            "with_gaps": _projected_with_gaps(db, session, job, result["content"], result["tid"], result["report"]),
             "changes": result["applied"], "gaps": gaps, "allowed": bool(plan["apply_all"]),
             "manual": [c["label"] for c in result["report"].get("checks", []) if c["id"] in ("cliches", "length", "words") and c["level"] != "ok"]}
 

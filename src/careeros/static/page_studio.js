@@ -99,7 +99,7 @@ function stBoostButton(b) {
     icon("spark"), done ? "Fully optimised" : b.score >= 95 ? "Optimise to 100" : "Fix everything → 95+", lim.apply_all ? null : lockTag("pro"));
 }
 
-async function stBoostModal(b) {
+async function stBoostModal(b, preselected = []) {
   let close;
   const body = h("div", { class: "st-boost-body" }, skeleton());
   const box = h("div", { class: "modal st-boost-modal", role: "dialog", "aria-modal": "true", "aria-label": "Apply all suggestions" },
@@ -110,7 +110,7 @@ async function stBoostModal(b) {
   let p;
   try { p = await api(`/api/studio/builds/${b.id}/optimize`); } catch (e) { body.replaceChildren(empty("Couldn't prepare the changes", e.message)); return; }
 
-  const picked = new Set();
+  const picked = new Set(preselected);
   const attest = h("input", { type: "checkbox", id: "st-attest" });
   const go_ = h("button", { class: "btn pri" }, icon("spark"), "Apply all suggestions");
   const est = h("b", { class: "mono" });
@@ -119,7 +119,12 @@ async function stBoostModal(b) {
     attestRow.hidden = !needAttest;
     go_.disabled = (needAttest && !attest.checked) || (!p.changes.length && !picked.size);
     const all = p.gaps.length && picked.size === p.gaps.length;
-    est.textContent = picked.size ? (all ? `≈ ${stNum(p.with_gaps)}` : `${stNum(p.projected)} – ${stNum(p.with_gaps)}`) : stNum(p.projected);
+    const selectedGain = [...picked].reduce((sum, name) => sum + (p.gaps.find((g) => g.display === name)?.impact || 0), 0);
+    const after = all ? p.with_gaps : Math.min(p.with_gaps, p.projected + selectedGain);
+    est.textContent = picked.size ? `\u2248 ${stNum(after)}` : stNum(p.projected);
+    go_.replaceChildren(icon("spark"), picked.size
+      ? `Confirm & add ${picked.size} skill${picked.size === 1 ? "" : "s"} \u2192 +${stNum(Math.max(0, after - p.projected))} pts`
+      : "Apply all suggestions");
   };
   attest.onchange = refresh;
   const attestRow = h("label", { class: "st-attest" }, attest,
@@ -127,6 +132,7 @@ async function stBoostModal(b) {
 
   const gapRows = p.gaps.map((g) => {
     const c = h("input", { type: "checkbox", "aria-label": `I have ${g.display}`, onchange: (e) => { e.target.checked ? picked.add(g.display) : picked.delete(g.display); refresh(); } });
+    c.checked = picked.has(g.display);
     return h("label", { class: "st-gaprow" }, c, h("span", { class: "st-gapname" }, g.display),
       tag(g.required ? "required" : "nice to have", g.required ? "bad" : "warn"), g.proposed ? h("span", { class: "mute" }, "awaiting your review") : null);
   });
@@ -135,14 +141,14 @@ async function stBoostModal(b) {
   body.replaceChildren(...[
     h("div", { class: "st-bstats" },
       stat("Now", h("b", { class: "mono" }, stNum(p.before))),
-      stat("Safe fixes only", h("b", { class: "mono" }, stNum(p.projected))),
+      stat("Safe fixes with your current verified facts", h("b", { class: "mono" }, stNum(p.verified_ceiling ?? p.projected))),
       stat("After this", est, "hl")),
     p.changes.length ? h("details", { class: "st-bchanges", open: p.changes.length <= 6 }, h("summary", {}, `${p.changes.length} safe change${p.changes.length === 1 ? "" : "s"} from your verified facts`),
       h("ul", {}, [...new Set(p.changes)].map((c) => h("li", {}, c)))) : h("p", { class: "mute" }, "No more automatic wording or ordering fixes."),
     p.gaps.length ? h("div", { class: "st-bgaps" },
       h("div", { class: "st-kw-h" }, "Missing from the posting · tick only what you really have"),
       gapRows, attestRow,
-      h("p", { class: "mute st-note" }, `Confirming all of them would lift the estimate to about ${stNum(p.with_gaps)}. Skills you leave unticked are never added.`)) :
+      h("p", { class: "mute st-note" }, `If you confirm all ${p.gaps.length} skills: about ${stNum(p.with_gaps)} (conditional). Skills you leave unticked are never added.`)) :
       h("p", { class: "mute" }, "Every posting keyword is already covered."),
     !p.gaps.length && !p.target_met ? h("p", { class: "mute st-note" }, "The rest of the gap comes from wording or structure that needs your judgement; use the Edit tab.") : null,
     p.manual.length ? h("p", { class: "mute st-note" }, "Still needs a human touch: " + p.manual.join("; ")) : null,
@@ -187,11 +193,14 @@ function stRail(b) {
   const applyAll = h("button", { class: "btn sm", disabled: ro || !usable.length,
     onclick: () => (lim.apply_all || usable.length === 1 ? stApply(usable.map((s) => s.id)) : toast("Applying several suggestions at once needs the Pro plan. Apply them one by one, or ask an administrator to upgrade.", true)) },
     icon("spark"), `Apply all safe (${usable.length})`, !lim.apply_all && usable.length > 1 ? lockTag("pro") : null);
-  const items = sugg.map((s) => {
+  const renderItem = (s) => {
     const can = s.applicable && !s.locked && !ro;
     const box = h("input", { type: "checkbox", disabled: !can, "aria-label": `Select: ${s.title}`, onchange: (e) => { e.target.checked ? ST.sel.add(s.id) : ST.sel.delete(s.id); syncCounter(); } });
     box.checked = ST.sel.has(s.id);
-    const imp = s.impact != null && s.impact !== 0 ? h("span", { class: "tag " + (s.impact > 0 ? "good" : "bad") + " mono" }, (s.impact > 0 ? "+" : "") + stNum(s.impact)) : null;
+    const impactText = s.kind === "gap" ? `Potential +${stNum(s.impact ?? 0)} pts`
+      : s.impact == null ? "+0.0 pts \u00b7 no score change predicted"
+        : `${s.impact > 0 ? "+" : ""}${stNum(s.impact)} pts${s.impact === 0 ? " \u00b7 no score change" : ""}`;
+    const imp = h("span", { class: "tag " + (s.impact > 0 ? "good" : "") + " mono" }, impactText);
     const missing = (b.report.missing || []).find((m) => m.term === s.term);
     return h("div", { class: "st-sg" + (s.locked ? " locked" : "") + (!s.applicable ? " gap" : "") },
       h("label", { class: "st-sg-check" }, box),
@@ -200,12 +209,22 @@ function stRail(b) {
         h("div", { class: "st-sg-detail" }, s.locked ? "Upgrade to see this suggestion." : s.detail),
         h("div", { class: "row st-sg-act" },
           can ? h("button", { class: "btn sm", onclick: () => stApply([s.id]) }, "Apply") : null,
-          !s.applicable && s.needs_confirmation && !ro ? h("button", { class: "btn sm", onclick: async () => {
+          !s.applicable && s.kind === "gap" && !ro ? h("button", { class: "btn sm", onclick: () => lim.apply_all
+            ? stBoostModal(b, [missing?.display || s.term])
+            : toast("Confirming skills in Fix everything needs the Pro plan.", true) }, icon("spark"), "Confirm if true") : null,
+          !s.applicable && s.needs_confirmation && !ro ? h("button", { class: "btn sm ghost", onclick: async () => {
             const r = await act(() => post("/api/studio/facts/propose", { subject: missing?.display || s.term, job_id: b.job_id }));
             if (r) toast(r.created ? `Added "${missing?.display || s.term}" as a fact to verify in Profile & facts. It is not used until you verify it.` : `Already in your facts (${r.status}).`);
           } }, icon("plus"), "Add as a fact to verify") : null,
           !s.applicable && !s.needs_confirmation ? h("button", { class: "btn sm ghost", onclick: () => go("profile") }, "Open Profile & facts") : null)));
-  });
+  };
+  const groups = [
+    ["improve", "Improvements", sugg.filter((s) => s.group === "improve")],
+    ["confirm", "Confirm if true", sugg.filter((s) => s.group === "confirm")],
+    ["polish", "Polish (no score change predicted)", sugg.filter((s) => s.group === "polish")],
+    ["manual", "Needs manual editing", sugg.filter((s) => s.group === "manual")],
+  ].filter(([, , rows]) => rows.length);
+  const items = groups.map(([, label, rows]) => h("section", { class: "st-sg-group" }, h("h4", {}, label), rows.map(renderItem)));
   syncCounter();
   const suggestions = h("div", { class: "card st-sugg" },
     h("div", { class: "card-h" }, h("h3", {}, icon("spark"), "Suggestions", h("span", { class: "tag mono" }, sugg.length)), counter),

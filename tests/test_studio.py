@@ -39,6 +39,25 @@ def seed_rich(db):
     return job
 
 
+def seed_mid(db):
+    fact(db, "contact", "Name: Asha Rao")
+    fact(db, "contact", "Email: asha@example.com")
+    for s in ("Python", "SQL", "Docker", "Kubernetes", "FastAPI", "Git", "Linux", "PostgreSQL", "Go", "REST", "Redis", "TypeScript"):
+        fact(db, "skill", s)
+    for n, org in enumerate(("Globex", "Initech", "Umbrella")):
+        bullets = [
+            "Built Python API services with SQL for internal reporting systems",
+            "Designed Docker deployments with Kubernetes for service releases",
+            "Integrated REST APIs with PostgreSQL-backed application workflows",
+            "Reviewed Git changes and documented Linux operational procedures",
+        ]
+        fact(db, "experience", f"Backend Engineer, {org} ({2018 + n * 2} - {2020 + n * 2})", "\n".join(bullets))
+    fact(db, "project", "Inventory API, Globex (2023)", "Built a Redis-backed inventory service with TypeScript and Go")
+    fact(db, "education", "B.Sc. Computer Science, State University (2014 - 2018)")
+    return add_job(db, title="Senior Backend Engineer", company="Acme",
+                   description="Required skills: Python, SQL, Docker, Kubernetes, AWS, Rust, Go, REST APIs.\nNice to have: Terraform")
+
+
 def test_thin_resume_is_flagged_and_never_padded_with_invented_text(db):
     job = seed(db)
     b = studio.build(db, ADMIN, job["id"], "jake", False)
@@ -51,7 +70,8 @@ def test_thin_resume_is_flagged_and_never_padded_with_invented_text(db):
 def test_optimise_grows_to_360_words_and_95_from_verified_facts(db):
     job = seed_rich(db)
     b = studio.build(db, ADMIN, job["id"], "jake", False)
-    full = studio.optimise(db, ADMIN, b["id"], ["Rust", "AWS"])
+    preview = studio.optimise_preview(db, ADMIN, b["id"])
+    full = studio.optimise(db, ADMIN, b["id"], [g["display"] for g in preview["gaps"]])
     assert full["build"]["report"]["stats"]["words"] >= 360
     assert full["build"]["report"]["stats"]["pages"] == 1
     assert full["after"] >= 95 and full["target_met"]
@@ -66,7 +86,8 @@ def test_word_tier_suggestions_grow_with_verified_facts_and_stay_optional(db):
     if tiers:
         r = studio.apply(db, ADMIN, b["id"], [tiers[-1]["id"]])
         assert r["build"]["report"]["stats"]["words"] > words
-    full = studio.optimise(db, ADMIN, b["id"], ["Rust", "AWS"])
+    preview = studio.optimise_preview(db, ADMIN, b["id"])
+    full = studio.optimise(db, ADMIN, b["id"], [g["display"] for g in preview["gaps"]])
     assert full["build"]["report"]["stats"]["words"] < 420
 
 
@@ -77,9 +98,40 @@ def test_build_uses_only_verified_facts_and_reports_gaps(db):
     assert "Asha Rao" in text and "Kubernetes" in text
     assert "Rust" not in text and "AWS" not in text and "Amazon" not in text
     gaps = [s for s in b["suggestions"] if s["kind"] == "gap"]
-    assert gaps and all(not s["applicable"] for s in gaps)
+    assert gaps and all(not s["applicable"] and s["needs_confirmation"] for s in gaps)
+    assert all(s["impact_basis"] == "attested_projection" and s["impact"] is not None and s["projected_after"] is not None for s in gaps)
     assert {m["display"] for m in b["report"]["missing"]} >= {"Rust"}
     assert 0 < b["score"] <= 100 and b["report"]["approximate"] is True
+
+
+def test_safe_suggestion_impact_matches_the_full_score_delta(db):
+    job = seed(db)
+    b = studio.build(db, ADMIN, job["id"], "jake", False)
+    suggestion = next(s for s in b["suggestions"] if s["applicable"] and s["kind"] == "verb")
+    assert suggestion["impact_basis"] == "full_score"
+    applied = studio.apply(db, ADMIN, b["id"], [suggestion["id"]])
+    assert suggestion["impact"] == round(applied["after"] - applied["before"], 1)
+    assert suggestion["projected_after"] == applied["after"]
+
+
+@pytest.mark.parametrize("profile", ["sparse", "rich", "mid"])
+def test_optimise_score_projections_match_attested_results(db, profile):
+    job = seed_mid(db) if profile == "mid" else seed_rich(db) if profile == "rich" else seed(db)
+    b = studio.build(db, ADMIN, job["id"], "jake", False)
+    fact_count = db.one("SELECT count(*) n FROM candidate_facts WHERE owner_id=current_owner() AND kind='skill'")["n"]
+    version_count = db.one("SELECT count(*) n FROM studio_versions WHERE build_id=?", (b["id"],))["n"]
+    p = studio.optimise_preview(db, ADMIN, b["id"])
+    assert db.one("SELECT count(*) n FROM candidate_facts WHERE owner_id=current_owner() AND kind='skill'")["n"] == fact_count
+    assert db.one("SELECT count(*) n FROM studio_versions WHERE build_id=?", (b["id"],))["n"] == version_count
+    assert p["verified_ceiling"] == p["projected"]
+    assert p["ceiling_basis"] == "safe_fixes_with_current_verified_facts"
+    safe_score = b["score"]
+    if p["changes"]:
+        safe_score = studio.optimise(db, ADMIN, b["id"], [])['after']
+    assert abs(p["projected"] - safe_score) <= 0.5
+    full = studio.optimise(db, ADMIN, b["id"], [g["display"] for g in p["gaps"]])
+    assert abs(p["with_gaps"] - full["after"]) <= 0.5
+    assert full["gaps"] == []
 
 
 def test_apply_suggestions_rewrites_weak_bullets_and_versions(db):
@@ -195,12 +247,17 @@ def test_optimise_applies_everything_and_reaches_target_only_with_confirmed_skil
     b = studio.build(db, ADMIN, job["id"], "jake", False)
     p = studio.optimise_preview(db, ADMIN, b["id"])
     assert p["allowed"] and p["with_gaps"] >= p["projected"] >= p["before"]
+    assert all(not g["applicable"] and g["needs_confirmation"] for g in p["gaps"])
+    assert p["verified_ceiling"] == p["projected"] and p["ceiling_basis"] == "safe_fixes_with_current_verified_facts"
     assert {g["display"] for g in p["gaps"]} >= {"Rust"} and any(g["required"] for g in p["gaps"])
+    assert all(g["impact_basis"] == "attested_projection" and g["impact"] is not None and g["projected_after"] is not None for g in p["gaps"])
     safe = studio.optimise(db, ADMIN, b["id"], [])
     assert safe["after"] >= safe["before"] and safe["confirmed"] == []
     text = rr.render_text(safe["build"]["layout"], "jake")
     assert "Migrated SQL databases" in text and "Rust" not in text and "AWS" not in text
     full = studio.optimise(db, ADMIN, b["id"], [g["display"] for g in safe["gaps"]])
+    assert abs(p["projected"] - safe["after"]) <= 0.5
+    assert abs(p["with_gaps"] - full["after"]) <= 0.5
     assert full["after"] >= 95 and full["target_met"] and full["gaps"] == []
     assert not [s for s in full["build"]["suggestions"] if s["applicable"] and s["patch"] and s["kind"] != "expand"]
     rows = db.query("SELECT f.subject, f.status, e.source FROM candidate_facts f JOIN fact_evidence e ON e.fact_id = f.id "

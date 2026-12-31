@@ -41,6 +41,7 @@ Every change, including one-click suggestions, is re-validated against the facts
 | 20 | All resumes: search, preview, download, duplicate, delete | all |
 | 21 | Score any resume: paste text, score against a job or structure only | all |
 | 22 | Keyboard: P PDF, L page, R recruiter, E edit, V versions, A apply first suggestion | all |
+| 23 | **Fix everything → 90+**: applies every safe suggestion in repeated rounds (never lowers the score), shows now / safe-only / estimated scores, and lets you tick missing posting skills you really have. Ticked skills need an attestation and are saved as verified facts with `resume-studio-confirmation` evidence under your name; unticked gaps are never added. One new version, undoable. | Pro+ |
 
 ## Templates
 
@@ -95,6 +96,7 @@ Components that cannot be scored are left out of the denominator. Bands: ≥90 e
 | `POST /api/studio/build` `{job_id, template, ai_polish}`, `POST /api/studio/bulk` | Build one; bulk build |
 | `GET /api/studio/builds?q=`, `GET/PUT/DELETE /api/studio/builds/{id}` | List; detail; manual edit; delete |
 | `POST /api/studio/builds/{id}/apply` `{suggestion_ids}` | Apply suggestions |
+| `GET /api/studio/builds/{id}/optimize`, `POST …/optimize` `{confirm_skills, attest}` | Preview / run one-click optimise (Pro+; skills need `attest: true`) |
 | `POST /api/studio/builds/{id}/score`, `/duplicate`, `/revert/{v}` | Re-score; duplicate; restore a version |
 | `GET /api/studio/builds/{id}/versions`, `/compare?a=&b=`, `/recruiter-view` | History; diff; parsed view |
 | `GET /api/studio/builds/{id}/file/{pdf\|docx\|txt}?inline=1&template=` | Download or preview (inline PDFs may be framed by the app itself only) |

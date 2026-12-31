@@ -145,3 +145,34 @@ def test_studio_http_routes_and_inline_pdf_framing(client):
     assert client.put("/api/studio/plan", json={"username": "admin", "plan": "free"}).json()["plan"] == "free"
     assert client.post("/api/studio/build", json={"job_id": job["id"], "template": "executive"}).status_code == 402
     assert client.get("/api/studio/templates/jake/sample.pdf").content.startswith(b"%PDF")
+
+
+def test_optimise_applies_everything_and_reaches_target_only_with_confirmed_skills(db):
+    job = seed(db)
+    b = studio.build(db, ADMIN, job["id"], "jake", False)
+    p = studio.optimise_preview(db, ADMIN, b["id"])
+    assert p["allowed"] and p["with_gaps"] >= p["projected"] >= p["before"]
+    assert {g["display"] for g in p["gaps"]} >= {"Rust"} and any(g["required"] for g in p["gaps"])
+    safe = studio.optimise(db, ADMIN, b["id"], [])
+    assert safe["after"] >= safe["before"] and safe["confirmed"] == []
+    text = rr.render_text(safe["build"]["layout"], "jake")
+    assert "Migrated SQL databases" in text and "Rust" not in text and "AWS" not in text
+    full = studio.optimise(db, ADMIN, b["id"], [g["display"] for g in safe["gaps"]])
+    assert full["after"] >= 90 and full["target_met"] and full["gaps"] == []
+    assert not [s for s in full["build"]["suggestions"] if s["applicable"] and s["patch"]]
+    rows = db.query("SELECT f.subject, f.status, e.source FROM candidate_facts f JOIN fact_evidence e ON e.fact_id = f.id "
+                    "WHERE f.kind = 'skill' AND e.source = 'resume-studio-confirmation'")
+    assert {r["status"] for r in rows} == {"verified"} and "Rust" in {r["subject"] for r in rows}
+
+
+def test_optimise_needs_pro_and_attestation(client):
+    d = client.app.state.db
+    job = seed(d)
+    bid = client.post("/api/studio/build", json={"job_id": job["id"], "template": "jake"}).json()["id"]
+    assert client.get(f"/api/studio/builds/{bid}/optimize").json()["target"] == 90
+    assert client.post(f"/api/studio/builds/{bid}/optimize", json={"confirm_skills": ["Rust"]}).status_code == 400
+    r = client.post(f"/api/studio/builds/{bid}/optimize", json={"confirm_skills": ["Rust", "AWS"], "attest": True})
+    assert r.status_code == 200, r.text
+    assert r.json()["after"] >= 90
+    client.put("/api/studio/plan", json={"username": "admin", "plan": "free"})
+    assert client.post(f"/api/studio/builds/{bid}/optimize", json={"confirm_skills": []}).status_code == 402

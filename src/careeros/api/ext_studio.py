@@ -8,6 +8,7 @@ from fastapi.responses import Response
 
 from .. import resume_render as rr
 from .. import studio
+from ..matching import rescore_all
 from ..studio import StudioError
 
 
@@ -103,6 +104,22 @@ def register(app: FastAPI, ctx: dict) -> None:
         if not isinstance(ids, list):
             raise HTTPException(400, "suggestion_ids must be a list")
         return run(studio.apply, db, s, bid, ids)
+
+    @app.get("/api/studio/builds/{bid}/optimize")
+    def build_optimise_preview(bid: int, s: dict = Depends(viewer)) -> dict:
+        return run(studio.optimise_preview, db, s, bid)
+
+    @app.post("/api/studio/builds/{bid}/optimize")
+    def build_optimise(bid: int, body: dict, s: dict = Depends(operator)) -> dict:
+        confirm = body.get("confirm_skills") or []
+        if not isinstance(confirm, list) or not all(isinstance(t, str) for t in confirm):
+            raise HTTPException(400, "confirm_skills must be a list of skill names")
+        if confirm and body.get("attest") is not True:
+            raise HTTPException(400, "confirm that you really have these skills before they are added")
+        result = run(studio.optimise, db, s, bid, confirm)
+        if result["confirmed"]:
+            rescore_all(db)
+        return result
 
     @app.post("/api/studio/builds/{bid}/revert/{version}")
     def build_revert(bid: int, version: int, s: dict = Depends(operator)) -> dict:

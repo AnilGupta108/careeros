@@ -90,6 +90,75 @@ async function stApply(ids) {
   stRefreshPlan(); ST.render();
 }
 
+function stBoostButton(b) {
+  const lim = b.plan.limits, ro = stReadOnly();
+  if (ro || b.score == null) return null;
+  const done = b.score >= 100;
+  return h("button", { class: "btn pri st-boost", disabled: done, title: done ? "Already 100" : "Apply every suggestion and confirm skills you have, in one go",
+    onclick: () => (lim.apply_all ? stBoostModal(b) : toast("One-click optimise needs the Pro plan. Apply suggestions one by one, or ask an administrator to upgrade.", true)) },
+    icon("spark"), done ? "Fully optimised" : b.score >= 90 ? "Optimise to 100" : "Fix everything → 90+", lim.apply_all ? null : lockTag("pro"));
+}
+
+async function stBoostModal(b) {
+  let close;
+  const body = h("div", { class: "st-boost-body" }, skeleton());
+  const box = h("div", { class: "modal st-boost-modal", role: "dialog", "aria-modal": "true", "aria-label": "Apply all suggestions" },
+    h("h3", { style: "margin:0 0 4px;font-size:18px" }, "Apply all suggestions"),
+    h("p", { class: "mute", style: "margin:0 0 12px" }, "Applies every safe fix, re-scores, and repeats until nothing improves. Saved as one new version you can undo."),
+    body);
+  close = overlay(box, "c");
+  let p;
+  try { p = await api(`/api/studio/builds/${b.id}/optimize`); } catch (e) { body.replaceChildren(empty("Couldn't prepare the changes", e.message)); return; }
+
+  const picked = new Set();
+  const attest = h("input", { type: "checkbox", id: "st-attest" });
+  const go_ = h("button", { class: "btn pri" }, icon("spark"), "Apply all suggestions");
+  const est = h("b", { class: "mono" });
+  const refresh = () => {
+    const needAttest = picked.size > 0;
+    attestRow.hidden = !needAttest;
+    go_.disabled = (needAttest && !attest.checked) || (!p.changes.length && !picked.size);
+    const all = p.gaps.length && picked.size === p.gaps.length;
+    est.textContent = picked.size ? (all ? `≈ ${stNum(p.with_gaps)}` : `${stNum(p.projected)} – ${stNum(p.with_gaps)}`) : stNum(p.projected);
+  };
+  attest.onchange = refresh;
+  const attestRow = h("label", { class: "st-attest" }, attest,
+    h("span", {}, "I confirm I really have the ticked skills. They are saved as verified facts under my name and may appear in any resume. Recruiters and interviews will test them."));
+
+  const gapRows = p.gaps.map((g) => {
+    const c = h("input", { type: "checkbox", "aria-label": `I have ${g.display}`, onchange: (e) => { e.target.checked ? picked.add(g.display) : picked.delete(g.display); refresh(); } });
+    return h("label", { class: "st-gaprow" }, c, h("span", { class: "st-gapname" }, g.display),
+      tag(g.required ? "required" : "nice to have", g.required ? "bad" : "warn"), g.proposed ? h("span", { class: "mute" }, "awaiting your review") : null);
+  });
+
+  const stat = (label, value, cls = "") => h("div", { class: "st-bstat " + cls }, h("span", { class: "l" }, label), value);
+  body.replaceChildren(...[
+    h("div", { class: "st-bstats" },
+      stat("Now", h("b", { class: "mono" }, stNum(p.before))),
+      stat("Safe fixes only", h("b", { class: "mono" }, stNum(p.projected))),
+      stat("After this", est, "hl")),
+    p.changes.length ? h("details", { class: "st-bchanges", open: p.changes.length <= 6 }, h("summary", {}, `${p.changes.length} safe change${p.changes.length === 1 ? "" : "s"} from your verified facts`),
+      h("ul", {}, [...new Set(p.changes)].map((c) => h("li", {}, c)))) : h("p", { class: "mute" }, "No more automatic wording or ordering fixes."),
+    p.gaps.length ? h("div", { class: "st-bgaps" },
+      h("div", { class: "st-kw-h" }, "Missing from the posting · tick only what you really have"),
+      gapRows, attestRow,
+      h("p", { class: "mute st-note" }, `Confirming all of them would lift the estimate to about ${stNum(p.with_gaps)}. Skills you leave unticked are never added.`)) :
+      h("p", { class: "mute" }, "Every posting keyword is already covered."),
+    !p.gaps.length && !p.target_met ? h("p", { class: "mute st-note" }, "The rest of the gap comes from wording or structure that needs your judgement; use the Edit tab.") : null,
+    p.manual.length ? h("p", { class: "mute st-note" }, "Still needs a human touch: " + p.manual.join("; ")) : null,
+    h("div", { class: "row", style: "justify-content:flex-end;gap:8px;margin-top:16px" },     h("button", { class: "btn ghost", onclick: () => close() }, "Cancel"), go_)].filter(Boolean));
+  refresh();
+  go_.onclick = async () => {
+    go_.disabled = true; go_.replaceChildren(spinner(), "Applying and re-checking…");
+    const r = await act(() => post(`/api/studio/builds/${b.id}/optimize`, { confirm_skills: [...picked], attest: picked.size ? attest.checked : false }));
+    if (!r) { go_.replaceChildren(icon("spark"), "Apply all suggestions"); refresh(); return; }
+    close();
+    ST.build = r.build; ST.sel.clear(); ST.last = r;
+    toast(`ATS ${stNum(r.before)} → ${stNum(r.after)}${r.target_met ? " · target reached" : r.gaps.length ? ` · ${r.gaps.length} keyword gap${r.gaps.length === 1 ? "" : "s"} left` : ""}`);
+    stRefreshPlan(); ST.render();
+  };
+}
+
 function stRail(b) {
   const rep = b.report, lim = b.plan.limits, ro = stReadOnly();
   const comps = (rep.components || []).filter((c) => c.score != null);
@@ -99,6 +168,7 @@ function stRail(b) {
       h("div", {}, h("div", { class: "l" }, "ATS match", h("span", { class: "st-approx", title: "An explainable approximation. No ATS vendor publishes its scoring; this checks the same things they parse: keywords, titles, sections, dates and whether the PDF text survives extraction." }, "≈")),
         h("div", { class: "st-band" }, tag(b.band || "–", { excellent: "good", good: "good", fair: "warn", weak: "bad" }[b.band] || "")),
         h("div", { class: "mute st-meta" }, `v${b.version} · ${stTpl(b.template)?.name || b.template}`))),
+    stBoostButton(b),
     h("div", { class: "st-comps" }, comps.map((c) => h("div", { class: "st-comp" },
       h("div", { class: "row sp" }, h("span", {}, c.label), h("span", { class: "mono" }, stNum(c.score), h("span", { class: "mute" }, ` · ${c.weight}%`))),
       h("div", { class: "bar " + (c.score >= 85 ? "good" : c.score >= 60 ? "warn" : "bad") }, h("i", { style: `width:${Math.max(2, c.score)}%` }))))),

@@ -670,6 +670,123 @@ def apply(db: Database, session: dict, build_id: int, ids: list[str]) -> dict:
             "diff": text_diff(before_text, after_text), "build": detail(db, build_id, session)}
 
 
+# ---------- one-click optimise ----------
+TARGET = 90.0
+MAX_ROUNDS = 6
+
+
+def _gaps(report: dict) -> list[dict]:
+    return [{"term": m["term"], "display": m["display"], "required": bool(m["required"])} for m in report.get("missing", [])]
+
+
+def _projected_with_gaps(report: dict) -> float | None:
+    """Score estimate if every missing keyword were a confirmed skill on the Skills line; other components unchanged."""
+    comps = {c["id"]: c["score"] for c in report.get("components", [])}
+    if not report.get("missing") or comps.get("keyword_match") is None:
+        return report.get("score")
+    req = len((report.get("keywords") or {}).get("required") or [])
+    comps["keyword_match"] = 100.0
+    if req and comps.get("skills_coverage") is not None:
+        missing_req = sum(1 for m in report["missing"] if m["required"])
+        comps["skills_coverage"] = min(100.0, comps["skills_coverage"] + 100.0 * missing_req / req)
+    scored = {k: v for k, v in comps.items() if v is not None and k in ats.WEIGHTS}
+    denom = sum(ats.WEIGHTS[k] for k in scored)
+    return round(sum(ats.WEIGHTS[k] * v for k, v in scored.items()) / denom, 1) if denom else None
+
+
+def _optimise(db: Database, session: dict, job: dict | None, content: dict, tid: str, report: dict) -> dict:
+    """Apply every safe suggestion, re-score, and repeat until nothing improves. Never returns a lower score."""
+    best = {"content": content, "tid": tid, "report": report, "applied": []}
+    current, cur_tid, cur_report, applied, rounds = content, tid, report, [], 0
+    for rounds in range(1, MAX_ROUNDS + 1):
+        changed = False
+        for s in build_suggestions(db, job, current, cur_report, cur_tid, None):
+            patch = s["patch"]
+            if not s["applicable"] or not patch:
+                continue
+            if patch["op"] == "set_template" and not template_allowed(db, session, patch["template"]):
+                continue
+            try:
+                nxt, nxt_tid = apply_patch(db, current, patch, cur_tid)
+            except StudioError:
+                continue
+            if nxt != current or nxt_tid != cur_tid:
+                current, cur_tid, changed = nxt, nxt_tid, True
+                applied.append(s["title"])
+        if not changed:
+            break
+        cur_report = ats.score(db, job, current, cur_tid)
+        if (cur_report["score"] or 0) >= (best["report"].get("score") or 0):
+            best = {"content": current, "tid": cur_tid, "report": cur_report, "applied": list(applied)}
+    return {**best, "rounds": rounds}
+
+
+def confirm_skills(db: Database, session: dict, terms: list[str], job_id: int | None) -> list[dict]:
+    """Record skills the signed-in user explicitly confirmed they have, as verified facts attributed to that user."""
+    out, now, actor = [], now_iso(), session["username"]
+    for raw in terms[:20]:
+        subject = re.sub(r"\s+", " ", str(raw or "")).strip()[:80]
+        if len(subject) < 2:
+            continue
+        existing = db.one("SELECT id, status FROM candidate_facts WHERE kind='skill' AND lower(subject)=?", (subject.lower(),))
+        quote = (f"Confirmed by {actor} in Resume Studio: \"I have this skill\""
+                 + (f" (gap in job #{job_id})" if job_id else "") + ".")
+        with db.tx() as conn:
+            if existing:
+                fid = existing["id"]
+                conn.execute("UPDATE candidate_facts SET status='verified', verified_by=?, verified_at=? WHERE id=?", (actor, now, fid))
+            else:
+                fid = conn.execute("INSERT INTO candidate_facts (kind, subject, body, level, status, verified_by, verified_at, created_at) "
+                                   "VALUES ('skill',?,'','listed','verified',?,?,?)", (subject, actor, now, now)).lastrowid
+            conn.execute("INSERT INTO fact_evidence (fact_id, source, quote, created_at) VALUES (?,?,?,?)",
+                         (fid, "resume-studio-confirmation", quote, now))
+            db.audit(actor, "fact.confirm", "fact", fid, json.dumps({"subject": subject, "source": "resume-studio"}), conn)
+        out.append({"id": fid, "subject": subject, "was": existing["status"] if existing else None})
+    return out
+
+
+def optimise_preview(db: Database, session: dict, build_id: int) -> dict:
+    b = _build_row(db, build_id)
+    job = _job(db, b["job_id"])
+    content = _content(db, b["resume_id"])
+    report = json.loads(b["report"] or "{}")
+    plan = PLANS[plan_name(db, session)]
+    result = _optimise(db, session, job, content, b["template"], report)
+    projected = result["report"].get("score") or 0
+    gaps = _gaps(result["report"])
+    pending = {r["s"] for r in db.query("SELECT lower(subject) s FROM candidate_facts WHERE kind='skill' AND status IN ('proposed','rejected')")}
+    for g in gaps:
+        g["proposed"] = g["term"].lower() in pending or g["display"].lower() in pending
+    return {"before": b["score"], "projected": projected, "target": TARGET, "target_met": projected >= TARGET,
+            "with_gaps": _projected_with_gaps(result["report"]),
+            "changes": result["applied"], "gaps": gaps, "allowed": bool(plan["apply_all"]),
+            "manual": [c["label"] for c in result["report"].get("checks", []) if c["id"] in ("cliches", "length") and c["level"] != "ok"]}
+
+
+def optimise(db: Database, session: dict, build_id: int, confirm: list[str] | None = None) -> dict:
+    require(db, session, "apply_all")
+    b = _build_row(db, build_id)
+    job = _job(db, b["job_id"])
+    confirmed = confirm_skills(db, session, confirm or [], b["job_id"]) if confirm else []
+    content = _content(db, b["resume_id"])
+    report = ats.score(db, job, content, b["template"]) if confirmed else json.loads(b["report"] or "{}")
+    result = _optimise(db, session, job, content, b["template"], report)
+    if result["content"] == content and result["tid"] == b["template"]:
+        if not confirmed:
+            raise StudioError(409, "Nothing left to apply automatically. Confirm missing skills you really have, or edit wording by hand.")
+    consume(db, session, "edits", 1)
+    before_text = rr.render_text(rr.build_layout(db, content), b["template"])
+    note = "Optimised: " + "; ".join(dict.fromkeys(result["applied"]))
+    if confirmed:
+        note = f"Confirmed {', '.join(c['subject'] for c in confirmed)}. " + note
+    new_report = save_version(db, b, result["content"], result["tid"], note, session["username"])
+    after_text = rr.render_text(rr.build_layout(db, result["content"]), result["tid"])
+    after = new_report["score"] or 0
+    return {"before": b["score"], "after": after, "target": TARGET, "target_met": after >= TARGET,
+            "applied": list(dict.fromkeys(result["applied"])), "rounds": result["rounds"], "confirmed": confirmed,
+            "gaps": _gaps(new_report), "diff": text_diff(before_text, after_text), "build": detail(db, build_id, session)}
+
+
 def text_diff(a: str, b: str) -> list[dict]:
     out = []
     for line in difflib.unified_diff(a.splitlines(), b.splitlines(), lineterm="", n=0):

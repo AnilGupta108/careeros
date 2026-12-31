@@ -57,6 +57,19 @@ def test_optimise_grows_to_350_words_and_95_from_verified_facts(db):
     assert full["after"] >= 95 and full["target_met"]
 
 
+def test_word_tier_suggestions_grow_with_verified_facts_and_stay_optional(db):
+    job = seed_rich(db)
+    b = studio.build(db, ADMIN, job["id"], "jake", False)
+    tiers = [s for s in b["suggestions"] if s["kind"] == "expand"]
+    words = b["report"]["stats"]["words"]
+    assert all(t["patch"]["op"] == "expand_content" for t in tiers)
+    if tiers:
+        r = studio.apply(db, ADMIN, b["id"], [tiers[-1]["id"]])
+        assert r["build"]["report"]["stats"]["words"] > words
+    full = studio.optimise(db, ADMIN, b["id"], ["Rust", "AWS"])
+    assert full["build"]["report"]["stats"]["words"] < 420
+
+
 def test_build_uses_only_verified_facts_and_reports_gaps(db):
     job = seed(db)
     b = studio.build(db, ADMIN, job["id"], "jake", False)
@@ -189,7 +202,7 @@ def test_optimise_applies_everything_and_reaches_target_only_with_confirmed_skil
     assert "Migrated SQL databases" in text and "Rust" not in text and "AWS" not in text
     full = studio.optimise(db, ADMIN, b["id"], [g["display"] for g in safe["gaps"]])
     assert full["after"] >= 95 and full["target_met"] and full["gaps"] == []
-    assert not [s for s in full["build"]["suggestions"] if s["applicable"] and s["patch"]]
+    assert not [s for s in full["build"]["suggestions"] if s["applicable"] and s["patch"] and s["kind"] != "expand"]
     rows = db.query("SELECT f.subject, f.status, e.source FROM candidate_facts f JOIN fact_evidence e ON e.fact_id = f.id "
                     "WHERE f.kind = 'skill' AND e.source = 'resume-studio-confirmation'")
     assert {r["status"] for r in rows} == {"verified"} and "Rust" in {r["subject"] for r in rows}

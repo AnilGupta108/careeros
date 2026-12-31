@@ -33,6 +33,7 @@ FEATURE_LABELS = {"apply_all": "Applying several suggestions at once", "ai_polis
                   "compare": "Version compare", "heatmap": "Keyword heatmap", "cover": "Matching cover letter"}
 CONTACT_RANK = {"email": 0, "phone": 1, "linkedin": 2, "github": 3}
 MAX_BULLETS, MAX_EXPERIENCES, MAX_PROJECTS, MAX_SKILLS = 5, 5, 3, 24
+WORD_TIERS = (350, 380, 400, 420)
 TARGET_WORDS = ats.MIN_WORDS + 25  # margin: the PDF text a parser reads can count slightly fewer words than the editor copy
 MAX_SKILLS_EXPANDED = 40
 SECTION_RANK = {"experience": 0, "project": 1, "education": 2}
@@ -328,16 +329,27 @@ def expand_content(db: Database, content: dict, job: dict | None, facts: list[di
                 out.append(line)
         return out
 
-    for section in content.get("sections", []):
-        fact = by_id.get(section.get("fact_id"))
-        if not fact or section.get("kind") not in ("experience", "project"):
-            continue
-        for line in spare(fact):
-            section["bullets"].append({"text": line, "fact_ids": [fact["id"]]})
-            present.add(_bullet_key(line))
-            notes.append("Added a verified bullet")
-            if enough():
-                return notes
+    def fill(limit: int) -> bool:
+        # Round-robin so every entry gains bullets evenly, up to `limit` per entry.
+        grew = True
+        while grew:
+            grew = False
+            for section in content.get("sections", []):
+                fact = by_id.get(section.get("fact_id"))
+                if not fact or section.get("kind") not in ("experience", "project") or len(section["bullets"]) >= limit:
+                    continue
+                line = next(iter(spare(fact)), None)
+                if line:
+                    section["bullets"].append({"text": line, "fact_ids": [fact["id"]]})
+                    present.add(_bullet_key(line))
+                    notes.append("Added a verified bullet")
+                    grew = True
+                    if enough():
+                        return True
+        return False
+
+    if fill(4):
+        return notes
     for kind in ("experience", "project", "education", "credential"):
         pool = [f for f in facts if f["kind"] == kind and f["id"] not in used]
         pool.sort(key=lambda f: -_relevance(f"{f['subject']} {f['body']}", kw) if kind in ("experience", "project") else -_year(f["end_date"], f["start_date"], f["subject"]))
@@ -359,6 +371,8 @@ def expand_content(db: Database, content: dict, job: dict | None, facts: list[di
         notes.append("Added a verified skill")
         if enough():
             return notes
+    if fill(8):
+        return notes
     summary = _long_summary(db, job, content, facts, kw)
     if summary and summary["text"] != (content.get("summary") or {}).get("text") and len(summary["text"]) > len((content.get("summary") or {}).get("text", "")):
         content["summary"] = summary
@@ -466,16 +480,24 @@ def build_suggestions(db: Database, job: dict | None, content: dict, report: dic
             {"op": "reorder_bullets", "kw": {"required": kw["required"], "nice": kw["nice"]}})
 
     words = (report.get("stats") or {}).get("words") or 0
-    if words < ats.MIN_WORDS:
-        expand_patch = {"op": "expand_content", "job_title": (job or {}).get("title", ""), "kw": {"required": kw["required"], "nice": kw["nice"]}}
+    tiers = [t for t in WORD_TIERS if words < t]
+    reachable = 0
+    for tier in tiers:
+        expand_patch = {"op": "expand_content", "target": tier + 25 if tier == ats.MIN_WORDS else tier,
+                        "job_title": (job or {}).get("title", ""), "kw": {"required": kw["required"], "nice": kw["nice"]}}
         try:
             grown, _ = apply_patch(db, content, expand_patch, tid)
         except StudioError:
-            grown = content
-        if grown != content:
-            add("expand", _sid("expand", words, len(json.dumps(content))), f"Add verified detail to reach {ats.MIN_WORDS}+ words",
-                f"This resume has {words} words. Adds unused bullets, roles, projects and skills from your verified facts only.", expand_patch)
-        else:
+            continue
+        got = _word_count(db, grown)
+        if got > words and (got >= tier or not reachable):
+            reachable = max(reachable, got)
+            note = "" if got >= tier else f" (your verified facts reach about {got})"
+            add("expand", _sid("expand", tier, words), f"Grow to {tier}+ words with verified detail{note}",
+                f"This resume has {words} words. Uses every verified fact with 3-4 bullets per entry first, then more roles, projects and skills. Never invents text.",
+                expand_patch)
+    if words < ats.MIN_WORDS:
+        if not reachable:
             add("manual", _sid("words", words), f"{words} words · aim for {ats.MIN_WORDS}+",
                 "All your verified facts are already used. Add more detail (bullets, projects, skills) in Profile & facts and verify it, then rebuild.",
                 None, applicable=False)
@@ -582,7 +604,8 @@ def apply_patch(db: Database, content: dict, patch: dict, tid: str) -> tuple[dic
         c.setdefault("sections", []).append(_section_for(f, {"required": [], "nice": []}, 2))
     elif op == "expand_content":
         stub = {"title": patch.get("job_title", ""), "id": None}
-        expand_content(db, c, stub if stub["title"] else None, list(facts.values()), patch.get("kw") or {"required": [], "nice": []})
+        expand_content(db, c, stub if stub["title"] else None, list(facts.values()), patch.get("kw") or {"required": [], "nice": []},
+                       int(patch.get("target") or TARGET_WORDS))
     elif op == "reorder_bullets":
         job_kw = patch.get("kw") or {"required": [], "nice": []}
         for s in c.get("sections", []):
@@ -842,6 +865,8 @@ def _optimise(db: Database, session: dict, job: dict | None, content: dict, tid:
                 continue
             if patch["op"] == "set_template" and not template_allowed(db, session, patch["template"]):
                 continue
+            if patch["op"] == "expand_content" and patch.get("target", 0) > TARGET_WORDS:
+                continue  # longer tiers are the user's choice, not part of one-click optimise
             try:
                 nxt, nxt_tid = apply_patch(db, current, patch, cur_tid)
             except StudioError:

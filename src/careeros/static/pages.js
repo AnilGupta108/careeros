@@ -1,6 +1,6 @@
 "use strict";
 const NAV = [
-  ["Workspace", [["home", "Command center"], ["hunt", "Job hunt"], ["inbox", "Approvals"], ["mail", "Email"], ["outreach", "Outreach"], ["copilot", "AI Copilot"], ["status", "Live status"], ["github", "GitHub"], ["linkedin", "LinkedIn"], ["jobs", "Jobs"], ["pipeline", "Pipeline"]]],
+  ["Workspace", [["home", "Command center"], ["guide", "Guide"], ["hunt", "Job hunt"], ["inbox", "Approvals"], ["mail", "Email"], ["outreach", "Outreach"], ["copilot", "AI Copilot"], ["status", "Live status"], ["github", "GitHub"], ["linkedin", "LinkedIn"], ["jobs", "Jobs"], ["pipeline", "Pipeline"]]],
   ["Profile", [["profile", "Profile & facts"], ["prefs", "Preferences"], ["studio", "Resume Studio"], ["resumes", "Resumes"], ["mysettings", "Appearance & device"]]],
   ["Automation", [["sources", "Sources"], ["queue", "Queue & schedules"], ["integrations", "Integrations"], ["credentials", "Vault"]]],
   ["Admin", [["cloud", "Cloud"], ["ai", "AI & APIs"], ["data", "Data browser"], ["sql", "SQL console"], ["users", "Users"], ["settings", "Settings"], ["audit", "Audit log"], ["backups", "Backups"]]],

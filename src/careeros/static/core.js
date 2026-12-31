@@ -78,6 +78,7 @@ const ICONS = {
   trendUp: "M3 17l6-6 4 4 8-8M15 7h6v6", trendDown: "M3 7l6 6 4-4 8 8M15 17h6v-6",
   layers: "M12 3l9 5-9 5-9-5zM3 13l9 5 9-5", user: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21a8 8 0 0 1 16 0",
   cmd: "M9 6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3z",
+  guide: "M4 4h6a3 3 0 0 1 2 1 3 3 0 0 1 2-1h6v15h-6a3 3 0 0 0-2 1 3 3 0 0 0-2-1H4zM12 5v15",
   mysettings: "M3 4h18v12H3zM8 20h8M12 16v4", download: "M12 3v12M7 10l5 5 5-5M4 21h16", upload: "M12 15V3M7 8l5-5 5 5M4 21h16", reset: "M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5",
   refresh: "M21 12a9 9 0 0 1-15.5 6.2L3 16M3 12a9 9 0 0 1 15.5-6.2L21 8M21 3v5h-5M3 21v-5h5", play: "M7 4l13 8-13 8z", pause: "M7 4h3v16H7zM14 4h3v16h-3z",
   copy: "M9 9h11v11H9zM5 15H4V4h11v1", keyboard: "M3 6h18v12H3zM7 10h.01M11 10h.01M15 10h.01M7 14h10",

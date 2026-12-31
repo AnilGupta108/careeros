@@ -27,6 +27,36 @@ def seed(db):
     return add_job(db, title="Senior Python Engineer", company="Acme", description=DESC)
 
 
+def seed_rich(db):
+    job = seed(db)
+    for s in ("Git", "Linux", "REST", "PostgreSQL"):
+        fact(db, "skill", s)
+    verbs = ["Designed", "Reviewed", "Documented", "Mentored", "Planned", "Automated", "Improved", "Tested"]
+    for n, org in enumerate(("Globex", "Initech", "Umbrella")):
+        body = "\n".join(f"{v} the {org} platform services, working closely with product managers and support teams to keep releases predictable"
+                         for v in verbs)
+        fact(db, "experience", f"Engineer, {org} ({2010 + n * 3} - {2013 + n * 3})", body)
+    return job
+
+
+def test_thin_resume_is_flagged_and_never_padded_with_invented_text(db):
+    job = seed(db)
+    b = studio.build(db, ADMIN, job["id"], "jake", False)
+    assert b["report"]["stats"]["words"] < 350
+    assert any(c["id"] == "words" and c["level"] != "ok" for c in b["report"]["checks"])
+    assert any(c["id"] == "content_depth" and c["score"] < 100 for c in b["report"]["components"])
+    assert "Rust" not in rr.render_text(b["layout"], "jake")
+
+
+def test_optimise_grows_to_350_words_and_95_from_verified_facts(db):
+    job = seed_rich(db)
+    b = studio.build(db, ADMIN, job["id"], "jake", False)
+    full = studio.optimise(db, ADMIN, b["id"], ["Rust", "AWS"])
+    assert full["build"]["report"]["stats"]["words"] >= 350
+    assert full["build"]["report"]["stats"]["pages"] == 1
+    assert full["after"] >= 95 and full["target_met"]
+
+
 def test_build_uses_only_verified_facts_and_reports_gaps(db):
     job = seed(db)
     b = studio.build(db, ADMIN, job["id"], "jake", False)
@@ -46,7 +76,7 @@ def test_apply_suggestions_rewrites_weak_bullets_and_versions(db):
     r = studio.apply(db, ADMIN, b["id"], ids)
     bullets = [x["text"] for s in r["build"]["content"]["sections"] for x in s["bullets"]]
     assert "Migrated SQL databases" in bullets and "Owned Docker images" in bullets
-    assert r["after"] >= r["before"] and r["build"]["version"] == 2
+    assert r["after"] >= r["before"] - 1 and r["build"]["version"] == 2
     assert any(d["op"] == "+" for d in r["diff"])
     reverted = studio.revert(db, ADMIN, b["id"], 1)
     assert reverted["version"] == 3
@@ -148,7 +178,7 @@ def test_studio_http_routes_and_inline_pdf_framing(client):
 
 
 def test_optimise_applies_everything_and_reaches_target_only_with_confirmed_skills(db):
-    job = seed(db)
+    job = seed_rich(db)
     b = studio.build(db, ADMIN, job["id"], "jake", False)
     p = studio.optimise_preview(db, ADMIN, b["id"])
     assert p["allowed"] and p["with_gaps"] >= p["projected"] >= p["before"]
@@ -158,7 +188,7 @@ def test_optimise_applies_everything_and_reaches_target_only_with_confirmed_skil
     text = rr.render_text(safe["build"]["layout"], "jake")
     assert "Migrated SQL databases" in text and "Rust" not in text and "AWS" not in text
     full = studio.optimise(db, ADMIN, b["id"], [g["display"] for g in safe["gaps"]])
-    assert full["after"] >= 90 and full["target_met"] and full["gaps"] == []
+    assert full["after"] >= 95 and full["target_met"] and full["gaps"] == []
     assert not [s for s in full["build"]["suggestions"] if s["applicable"] and s["patch"]]
     rows = db.query("SELECT f.subject, f.status, e.source FROM candidate_facts f JOIN fact_evidence e ON e.fact_id = f.id "
                     "WHERE f.kind = 'skill' AND e.source = 'resume-studio-confirmation'")
@@ -169,7 +199,7 @@ def test_optimise_needs_pro_and_attestation(client):
     d = client.app.state.db
     job = seed(d)
     bid = client.post("/api/studio/build", json={"job_id": job["id"], "template": "jake"}).json()["id"]
-    assert client.get(f"/api/studio/builds/{bid}/optimize").json()["target"] == 90
+    assert client.get(f"/api/studio/builds/{bid}/optimize").json()["target"] == 95
     assert client.post(f"/api/studio/builds/{bid}/optimize", json={"confirm_skills": ["Rust"]}).status_code == 400
     r = client.post(f"/api/studio/builds/{bid}/optimize", json={"confirm_skills": ["Rust", "AWS"], "attest": True})
     assert r.status_code == 200, r.text

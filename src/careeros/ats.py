@@ -16,10 +16,13 @@ from .profile import DATE_RANGE, EMAIL, GITHUB, LINKEDIN
 # Lenient on purpose: "+91 98765 43210" and "(415) 555-0100" are both phone numbers to a recruiter.
 PHONE = re.compile(r"(?<![\w@])\+?\(?\d[\d\s().-]{6,16}\d(?!\w)")
 
-WEIGHTS = {"keyword_match": 40, "skills_coverage": 15, "title_match": 15, "section_completeness": 15,
-           "date_consistency": 5, "parse_integrity": 10}
+# A resume under MIN_WORDS reads as thin to recruiters and parsers, so depth is scored (a full score at MIN_WORDS or more).
+MIN_WORDS = 350
+WEIGHTS = {"keyword_match": 36, "skills_coverage": 13, "title_match": 13, "section_completeness": 13,
+           "date_consistency": 5, "parse_integrity": 10, "content_depth": 10}
 LABELS = {"keyword_match": "Keyword match", "skills_coverage": "Skills coverage", "title_match": "Job title match",
-          "section_completeness": "Sections", "date_consistency": "Dates", "parse_integrity": "Parse integrity"}
+          "section_completeness": "Sections", "date_consistency": "Dates", "parse_integrity": "Parse integrity",
+          "content_depth": "Content depth"}
 NICE_RE = re.compile(r"\b(nice[ -]to[ -]haves?|preferred qualifications|preferred skills|bonus points|good to have|pluses|bonus)\b", re.I)
 TITLE_STOP = {"and", "the", "of", "for", "with", "to", "in", "at", "remote", "hybrid", "onsite", "sr", "jr", "i", "ii",
               "iii", "iv", "m", "f", "d", "x", "full", "time", "part", "contract", "india"}
@@ -48,6 +51,10 @@ PRONOUN_ANY = re.compile(r"\b(?:I|me|my|we|our)\b")
 STRONG_HINT = re.compile(r"^[A-Z][a-z]+(?:ed|t)\b")
 DATE_STYLES = [("Mon YYYY", re.compile(r"^[A-Z][a-z]{2}\.? \d{4}$")), ("Month YYYY", re.compile(r"^[A-Z][a-z]{3,} \d{4}$")),
                ("YYYY", re.compile(r"^\d{4}$")), ("MM/YYYY", re.compile(r"^\d{1,2}/\d{4}$"))]
+
+
+def depth_score(text: str) -> float:
+    return round(min(100.0, 100.0 * len((text or "").split()) / MIN_WORDS), 1)
 
 
 def band(score: float | None) -> str:
@@ -190,6 +197,10 @@ def _checks(layout: dict, text: str, pages: int | None, kw: dict) -> tuple[list[
         add("glyphs", "warn", "Non-Latin characters", "The PDF uses standard fonts; non-Latin text shows as '?'. Use DOCX for those.")
     quantified = sum(bool(re.search(r"\d", b)) for b in bullets)
     words = len(text.split())
+    if words < MIN_WORDS:
+        add("words", "warn", f"{words} words · aim for {MIN_WORDS}+", f"Add {MIN_WORDS - words} more words of real detail: more bullets, projects or skills from your verified facts.")
+    else:
+        add("words", "ok", f"{words} words")
     stats = {"pages": pages, "words": words, "bullets": len(bullets), "quantified": quantified,
              "avg_bullet_words": round(sum(len(b.split()) for b in bullets) / len(bullets), 1) if bullets else 0}
     return checks, stats
@@ -218,6 +229,7 @@ def score(db: Database, job: dict | None, content: dict, tid: str | None = None,
                "skills": bool(layout["skills"]), "experience": "experience" in headings,
                "education": any(h.startswith("education") for h in headings)}
     comps["section_completeness"] = round(100 * sum(present.values()) / len(present), 1)
+    comps["content_depth"] = depth_score(text)
     exp = [e for b in layout["blocks"] if b["heading"] == "Experience" for e in b["entries"]]
     comps["date_consistency"] = round(100 * sum(bool(e["dates"]) for e in exp) / len(exp), 1) if exp else None
     integrity: list[dict] = []
@@ -292,7 +304,7 @@ def score_plain(db: Database, job: dict | None, text: str) -> dict:
                "experience": any("EXPERIENCE" in s for s in upper), "education": "EDUCATION" in upper}
     comps = {"keyword_match": round(100 * got / total, 1) if total else None,
              "section_completeness": round(100 * sum(present.values()) / 5, 1),
-             "date_consistency": 100.0 if parsed["dates"] else 0.0}
+             "date_consistency": 100.0 if parsed["dates"] else 0.0, "content_depth": depth_score(text)}
     t = clean_title((job or {}).get("title", "")).lower()
     comps["title_match"] = (100.0 if t and t in text.lower() else round(50.0 * len(_words(t) & _words(text)) / len(_words(t)), 1)
                             if t and _words(t) else None)

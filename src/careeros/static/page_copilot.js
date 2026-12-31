@@ -183,13 +183,13 @@ PAGES.status = async () => {
     const qs = queueState(q, agent), fails = q.failed_recent || [], failing = src.failing_list || [];
     const share = u.db_share == null ? null : Math.min(1, u.db_share), burnTone = share == null ? "" : share > 0.85 ? "bad" : share > 0.6 ? "warn" : "good";
     const workerCard = h("div", { class: "card ops" },
-      h("div", { class: "row sp" }, h("h3", {}, "Worker & queue"), h("span", { class: "status-dot " + qs.tone }, qs.label)),
+      h("div", { class: "row sp" }, h("h3", {}, "Worker & queue"), h("span", { class: "ops-state " + qs.tone }, qs.label)),
       h("div", { class: "ops-stats" },
         stat("Workers online", `${agent.online ?? 0}/${agent.total ?? 0}`, agent.alive ? "" : "bad"),
         stat("Queued", q.depth || 0), stat("Running", q.running || 0), stat("Failed · 7d", fails.length, fails.length ? "bad" : "")),
       h("p", { class: "mute ops-note" }, qs.note),
-      (agent.workers || []).length ? h("div", { class: "ops-workers" }, agent.workers.map((w) => h("div", { class: "row sp" },
-        h("span", { class: "mono" }, w.name), h("span", { class: "mute" }, w.current ? `running ${w.current}` : w.role),
+      (agent.workers || []).length ? h("div", { class: "ops-workers" }, agent.workers.map((w) => h("div", { class: "ops-worker" },
+        h("span", { class: "mono ops-wn" }, w.name), h("span", { class: "mute ops-wr" }, w.current ? `running ${w.current}` : w.role),
         tag(!w.alive ? "offline" : w.paused ? "paused" : "online", !w.alive ? "bad" : w.paused ? "warn" : "good")))) : null,
       fails.length ? failureLog(fails) : null,
       h("div", { class: "row", style: "margin-top:10px" },
@@ -197,8 +197,8 @@ PAGES.status = async () => {
           : h("button", { class: "btn sm", onclick: () => workerAction("pause") }, icon("pause"), "Pause")) : null,
         h("button", { class: "btn sm ghost", onclick: () => go("queue") }, "Open queue")));
     const aiCard = h("div", { class: "card ops" },
-      h("div", { class: "row sp" }, h("h3", {}, "AI health"), h("span", { class: "status-dot " + (!a.enabled ? "idle" : a.ready ? "good" : "warn") }, !a.enabled ? "Off" : a.ready ? "Ready" : "Degraded")),
-      (a.providers || []).length ? (a.providers || []).map((p) => h("div", { class: "row sp", style: "margin-top:6px" }, h("span", { class: "mono" }, `${p.id} · ${p.model}`),
+      h("div", { class: "row sp" }, h("h3", {}, "AI health"), h("span", { class: "ops-state " + (!a.enabled ? "idle" : a.ready ? "good" : "warn") }, !a.enabled ? "Off" : a.ready ? "Ready" : "Degraded")),
+      (a.providers || []).length ? (a.providers || []).map((p) => h("div", { class: "ops-worker", style: "margin-top:6px" }, h("span", { class: "mono ops-wn" }, `${p.id} · ${p.model}`),
         tag(!p.enabled ? "off" : p.cooldown ? "paused" : "ready", !p.enabled ? "" : p.cooldown ? "warn" : "good")))
         : h("p", { class: "mute" }, "No AI provider configured. Job discovery and scoring still work without one."),
       h("div", { class: "mute", style: "margin-top:8px" }, a.last_call ? `Last call ${a.last_call.ok ? "succeeded" : "failed"} ${ago(a.last_call.at)} · ${a.last_call.purpose}` : "No AI calls recorded."),
@@ -208,7 +208,7 @@ PAGES.status = async () => {
       h("div", { class: "ops-l", style: "margin-top:6px" }, "Database storage"),
       h("div", { class: "meter " + burnTone, role: "meter", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": share == null ? "0" : String(Math.round(share * 100)), "aria-label": "Database storage used" },
         h("i", { style: `width:${share == null ? 0 : Math.max(2, share * 100)}%` })),
-      h("div", { class: "row sp mute num" }, h("span", {}, bytes(u.db_bytes)), h("span", {}, u.db_cap_bytes ? `cap ${bytes(u.db_cap_bytes)}` : "no cap set")),
+      h("div", { class: "ops-meter-foot mute num" }, h("span", {}, bytes(u.db_bytes)), h("span", {}, u.db_cap_bytes ? `cap ${bytes(u.db_cap_bytes)}` : "no cap set")),
       h("div", { class: "ops-stats", style: "margin-top:10px" },
         stat("Active jobs", (u.active_jobs ?? 0).toLocaleString()), stat("Source interval", dur(u.interval_seconds)),
         stat("Sweep every", dur(u.sweep_seconds)), stat("Parallel fetches", u.parallel_fetches ?? "–")),

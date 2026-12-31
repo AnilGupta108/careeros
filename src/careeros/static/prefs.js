@@ -5,7 +5,7 @@
 // Preferences never contain secrets and every value is validated against an allow-list or clamp on read, write, import and sync.
 const Prefs = (() => {
   const KEY = "careeros.prefs.v1", LEGACY_THEME = "theme";
-  const PAGE_IDS = ["home", "hunt", "inbox", "jobs", "pipeline", "mail", "outreach", "copilot", "status", "github", "linkedin", "profile", "prefs", "resumes",
+  const PAGE_IDS = ["home", "guide", "hunt", "inbox", "jobs", "pipeline", "mail", "outreach", "copilot", "status", "github", "linkedin", "profile", "prefs", "resumes",
     "sources", "queue", "integrations", "credentials", "cloud", "ai", "data", "sql", "users", "settings", "audit", "backups", "mysettings", "studio"];
   const ADMIN_PAGES = ["cloud", "ai", "data", "sql", "users", "settings", "audit", "backups"];
   // Pages hidden in Simple mode (UX only: routes and server-side role checks are unchanged).
@@ -22,7 +22,7 @@ const Prefs = (() => {
     violet: { label: "Violet", light: "#6d28d9", dark: "#a78bfa" },
   };
   // Pages that can never be hidden from the sidebar, so settings stay reachable.
-  const NAV_LOCKED = ["home", "mysettings"];
+  const NAV_LOCKED = ["home", "mysettings", "guide"];
   const HOME_SECTIONS = ["spotlight", "checklist", "kpis", "funnel", "workbench"];
   const HOME_CARDS = ["spotlight", "checklist", "kpis", "funnel", "matches", "skills", "sync", "autopilot"];
   const JOB_CHIPS = ["strong", "remote", "new", "hide"];

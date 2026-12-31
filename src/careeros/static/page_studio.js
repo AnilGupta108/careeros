@@ -96,7 +96,7 @@ function stBoostButton(b) {
   const done = b.score >= 100;
   return h("button", { class: "btn pri st-boost", disabled: done, title: done ? "Already 100" : "Apply every suggestion and confirm skills you have, in one go",
     onclick: () => (lim.apply_all ? stBoostModal(b) : toast("One-click optimise needs the Pro plan. Apply suggestions one by one, or ask an administrator to upgrade.", true)) },
-    icon("spark"), done ? "Fully optimised" : b.score >= 90 ? "Optimise to 100" : "Fix everything → 90+", lim.apply_all ? null : lockTag("pro"));
+    icon("spark"), done ? "Fully optimised" : b.score >= 95 ? "Optimise to 100" : "Fix everything → 95+", lim.apply_all ? null : lockTag("pro"));
 }
 
 async function stBoostModal(b) {
@@ -219,7 +219,7 @@ function stRail(b) {
   const st = rep.stats || {};
   const health = h("div", { class: "card st-checks" },
     h("div", { class: "card-h" }, h("h3", {}, icon("shield"), "Recruiter checks"), h("span", { class: "mono mute" }, `${checks.length - issues.length}/${checks.length} pass`)),
-    h("div", { class: "st-stats" }, [["Pages", st.pages], ["Words", st.words], ["Bullets", st.bullets], ["With numbers", st.quantified]].map(([l, v]) => h("div", {}, h("span", { class: "l" }, l), h("b", { class: "mono" }, v ?? "–")))),
+    h("div", { class: "st-stats" }, [["Pages", st.pages], ["Words", st.words == null ? null : `${st.words}/350`], ["Bullets", st.bullets], ["With numbers", st.quantified]].map(([l, v]) => h("div", {}, h("span", { class: "l" }, l), h("b", { class: "mono" }, v ?? "–")))),
     h("ul", { class: "st-checklist" }, [...issues, ...checks.filter((c) => c.level === "ok")].map((c) => h("li", { class: "lvl-" + c.level }, h("i", { "aria-hidden": "true" }),
       h("div", {}, h("span", {}, c.label), c.detail ? h("small", {}, c.detail) : null)))),
     (rep.integrity || []).length ? h("details", { class: "st-integrity" }, h("summary", {}, "Parse integrity (PDF and Word round-trip)"),
@@ -418,8 +418,8 @@ async function stStudio() {
         h("h2", {}, "Build your first tailored resume"), h("p", { class: "mute" }, "Pick a job on the left and a template. The studio picks your most relevant verified facts, orders skills by the posting's keywords, scores it like an ATS, and shows you the exact PDF."),
         h("div", { class: "row", style: "justify-content:center" }, h("button", { class: "btn pri", disabled: ro, onclick: () => buildBtn.click() }, icon("spark"), "Build now"), h("button", { class: "btn", onclick: () => go("profile") }, "Check my facts"))));
       rail.replaceChildren(h("div", { class: "card" }, h("h3", {}, icon("shield"), "How scoring works"),
-        h("ul", { class: "st-how" }, h("li", {}, h("b", {}, "Keywords 40%"), " required and nice-to-have terms found in the text parsed back out of your PDF"),
-          h("li", {}, h("b", {}, "Skills 15% · Title 15% · Sections 15%")), h("li", {}, h("b", {}, "Dates 5% · Parse integrity 10%"), " PDF and Word round-trip"),
+        h("ul", { class: "st-how" }, h("li", {}, h("b", {}, "Keywords 36%"), " required and nice-to-have terms found in the text parsed back out of your PDF"),
+          h("li", {}, h("b", {}, "Skills 13% · Title 13% · Sections 13% · Depth 10%")), h("li", {}, h("b", {}, "Dates 5% · Parse integrity 10%"), " PDF and Word round-trip"),
           h("li", {}, "It's an honest approximation. A gap is reported, never filled with an invented skill."))));
       return;
     }

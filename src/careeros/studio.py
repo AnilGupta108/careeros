@@ -33,6 +33,9 @@ FEATURE_LABELS = {"apply_all": "Applying several suggestions at once", "ai_polis
                   "compare": "Version compare", "heatmap": "Keyword heatmap", "cover": "Matching cover letter"}
 CONTACT_RANK = {"email": 0, "phone": 1, "linkedin": 2, "github": 3}
 MAX_BULLETS, MAX_EXPERIENCES, MAX_PROJECTS, MAX_SKILLS = 5, 5, 3, 24
+TARGET_WORDS = ats.MIN_WORDS + 25  # margin: the PDF text a parser reads can count slightly fewer words than the editor copy
+MAX_SKILLS_EXPANDED = 40
+SECTION_RANK = {"experience": 0, "project": 1, "education": 2}
 POLISH_SYSTEM = ("Rewrite the resume bullet to be concise and start with a strong past-tense action verb. Keep every "
                  "fact, number, technology and name exactly; add nothing new. Reply with the bullet only, one line.")
 
@@ -210,6 +213,7 @@ def compose(db: Database, job: dict | None) -> dict:
     edu = sorted((f for f in facts if f["kind"] in ("education", "credential")), key=lambda f: -_year(f["end_date"], f["start_date"], f["subject"]))
     content["sections"] += [_section_for(f, kw, 2) for f in edu[:4]]
     _cover_missing(db, content, job, facts, kw)
+    expand_content(db, content, job, facts, kw)
     return content
 
 
@@ -257,6 +261,109 @@ def _add_line(content: dict, fact: dict, line: str, kw: dict) -> None:
                    len(content["sections"]))
         content["sections"].insert(idx, section)
     section["bullets"].append({"text": line, "fact_ids": [fact["id"]]})
+
+
+def _word_count(db: Database, content: dict) -> int:
+    return len(_content_text(db, content).split())
+
+
+def _bullet_key(text: str) -> str:
+    return re.sub(r"\W+", " ", text.lower()).strip()
+
+
+def _insert_section(content: dict, section: dict) -> None:
+    rank = SECTION_RANK.get(section["kind"], 3)
+    idx = 0
+    for i, s in enumerate(content["sections"]):
+        if SECTION_RANK.get(s.get("kind"), 3) <= rank:
+            idx = i + 1
+    content["sections"].insert(idx, section)
+
+
+def _long_summary(db: Database, job: dict | None, content: dict, facts: list[dict], kw: dict) -> dict | None:
+    """A fuller summary built only from verified facts: target title, recent roles and the strongest skills."""
+    by_id = {f["id"]: f for f in facts}
+    skills = _skill_order([by_id[i] for i in content.get("skills", []) if i in by_id], kw)[:8]
+    roles = []
+    for s in content.get("sections", []):
+        if s.get("kind") == "experience" and s.get("fact_id") in by_id and s.get("title") and s.get("org"):
+            roles.append((s["title"], s["org"], s["fact_id"]))
+    parts, ids = [], []
+    title = ats.clean_title((job or {}).get("title", ""))
+    if title:
+        parts.append(f"Targeting {title} roles.")
+    if roles:
+        parts.append("Experience as " + "; ".join(f"{t} at {o}" for t, o, _ in roles[:3]) + ".")
+        ids += [fid for _, _, fid in roles[:3]]
+    if skills:
+        parts.append("Core skills: " + ", ".join(display(f["subject"]) for f in skills) + ".")
+        ids += [f["id"] for f in skills]
+    if not parts or not ids:
+        return None
+    candidate = {"text": " ".join(parts), "fact_ids": list(dict.fromkeys(ids))}
+    return candidate if validate_resume(db, {"summary": candidate})["valid"] else None
+
+
+def expand_content(db: Database, content: dict, job: dict | None, facts: list[dict], kw: dict, target: int = TARGET_WORDS) -> list[str]:
+    """Grow a thin resume toward `target` words using ONLY verified facts: unused bullets, further roles and projects,
+    education, remaining skills, then a fuller summary. Stops as soon as the target is met; never invents text."""
+    notes: list[str] = []
+
+    def enough() -> bool:
+        return _word_count(db, content) >= target
+
+    if enough():
+        return notes
+    present = {_bullet_key(b["text"]) for s in content.get("sections", []) for b in s.get("bullets", [])}
+    used = {s.get("fact_id") for s in content.get("sections", [])}
+    by_id = {f["id"]: f for f in facts}
+
+    def spare(fact: dict) -> list[str]:
+        out = []
+        for line in sorted(_lines(fact["body"]), key=lambda l: -_relevance(l, kw)):
+            if line.lower().startswith("technologies:"):
+                continue
+            keys = {_bullet_key(line), _bullet_key(rewrite_opener(line) or line)}
+            if not keys & present:
+                out.append(line)
+        return out
+
+    for section in content.get("sections", []):
+        fact = by_id.get(section.get("fact_id"))
+        if not fact or section.get("kind") not in ("experience", "project"):
+            continue
+        for line in spare(fact):
+            section["bullets"].append({"text": line, "fact_ids": [fact["id"]]})
+            present.add(_bullet_key(line))
+            notes.append("Added a verified bullet")
+            if enough():
+                return notes
+    for kind in ("experience", "project", "education", "credential"):
+        pool = [f for f in facts if f["kind"] == kind and f["id"] not in used]
+        pool.sort(key=lambda f: -_relevance(f"{f['subject']} {f['body']}", kw) if kind in ("experience", "project") else -_year(f["end_date"], f["start_date"], f["subject"]))
+        for fact in pool:
+            section = _section_for(fact, kw, 99)
+            if not section["bullets"] and kind in ("education", "credential"):
+                section["bullets"] = []
+            _insert_section(content, section)
+            used.add(fact["id"])
+            present.update(_bullet_key(b["text"]) for b in section["bullets"])
+            notes.append(f"Added {section['title'] or 'a section'} from your verified facts")
+            if enough():
+                return notes
+    have = set(content.get("skills", []))
+    for f in _skill_order([f for f in facts if f["kind"] == "skill" and f["id"] not in have], kw):
+        if len(content.get("skills", [])) >= MAX_SKILLS_EXPANDED:
+            break
+        content.setdefault("skills", []).append(f["id"])
+        notes.append("Added a verified skill")
+        if enough():
+            return notes
+    summary = _long_summary(db, job, content, facts, kw)
+    if summary and summary["text"] != (content.get("summary") or {}).get("text") and len(summary["text"]) > len((content.get("summary") or {}).get("text", "")):
+        content["summary"] = summary
+        notes.append("Wrote a fuller summary from your verified facts")
+    return notes
 
 
 # ---------- suggestions ----------
@@ -358,6 +465,21 @@ def build_suggestions(db: Database, job: dict | None, content: dict, report: dic
             "Put the most relevant bullet first in each role", "Bullets that mention posting keywords move to the top.",
             {"op": "reorder_bullets", "kw": {"required": kw["required"], "nice": kw["nice"]}})
 
+    words = (report.get("stats") or {}).get("words") or 0
+    if words < ats.MIN_WORDS:
+        expand_patch = {"op": "expand_content", "job_title": (job or {}).get("title", ""), "kw": {"required": kw["required"], "nice": kw["nice"]}}
+        try:
+            grown, _ = apply_patch(db, content, expand_patch, tid)
+        except StudioError:
+            grown = content
+        if grown != content:
+            add("expand", _sid("expand", words, len(json.dumps(content))), f"Add verified detail to reach {ats.MIN_WORDS}+ words",
+                f"This resume has {words} words. Adds unused bullets, roles, projects and skills from your verified facts only.", expand_patch)
+        else:
+            add("manual", _sid("words", words), f"{words} words · aim for {ats.MIN_WORDS}+",
+                "All your verified facts are already used. Add more detail (bullets, projects, skills) in Profile & facts and verify it, then rebuild.",
+                None, applicable=False)
+
     dup_check = next((c for c in report.get("checks", []) if c["id"] == "duplicates"), None)
     if dup_check and dup_check["level"] != "ok":
         add("clean", _sid("dups", dup_check["label"]), "Remove duplicate bullets", dup_check["label"], {"op": "remove_duplicates"})
@@ -389,7 +511,7 @@ def build_suggestions(db: Database, job: dict | None, content: dict, report: dic
                 None, applicable=False)
 
     _estimate(db, job, content, tid, out)
-    order = {"keyword": 0, "title": 1, "order": 2, "verb": 3, "contact": 4, "section": 5, "fit": 6, "pronoun": 7,
+    order = {"keyword": 0, "title": 1, "expand": 2, "order": 2, "verb": 3, "contact": 4, "section": 5, "fit": 6, "pronoun": 7,
              "clean": 8, "gap": 9, "manual": 10}
     out.sort(key=lambda s: (not s["applicable"], -(s["impact"] or 0), order.get(s["kind"], 11)))
     if session is not None:
@@ -458,6 +580,9 @@ def apply_patch(db: Database, content: dict, patch: dict, tid: str) -> tuple[dic
         if not f:
             raise StudioError(409, "that fact is no longer verified")
         c.setdefault("sections", []).append(_section_for(f, {"required": [], "nice": []}, 2))
+    elif op == "expand_content":
+        stub = {"title": patch.get("job_title", ""), "id": None}
+        expand_content(db, c, stub if stub["title"] else None, list(facts.values()), patch.get("kw") or {"required": [], "nice": []})
     elif op == "reorder_bullets":
         job_kw = patch.get("kw") or {"required": [], "nice": []}
         for s in c.get("sections", []):
@@ -682,7 +807,7 @@ def apply(db: Database, session: dict, build_id: int, ids: list[str]) -> dict:
 
 
 # ---------- one-click optimise ----------
-TARGET = 90.0
+TARGET = 95.0
 MAX_ROUNDS = 6
 
 
@@ -771,7 +896,7 @@ def optimise_preview(db: Database, session: dict, build_id: int) -> dict:
     return {"before": b["score"], "projected": projected, "target": TARGET, "target_met": projected >= TARGET,
             "with_gaps": _projected_with_gaps(result["report"]),
             "changes": result["applied"], "gaps": gaps, "allowed": bool(plan["apply_all"]),
-            "manual": [c["label"] for c in result["report"].get("checks", []) if c["id"] in ("cliches", "length") and c["level"] != "ok"]}
+            "manual": [c["label"] for c in result["report"].get("checks", []) if c["id"] in ("cliches", "length", "words") and c["level"] != "ok"]}
 
 
 def optimise(db: Database, session: dict, build_id: int, confirm: list[str] | None = None) -> dict:

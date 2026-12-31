@@ -331,7 +331,7 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
     @app.get("/api/sources")
     def sources(s: dict = Depends(viewer)) -> list:
         return db.query("SELECT s.*, (SELECT COUNT(*) FROM jobs j WHERE j.source_id=s.id AND j.status='open') AS open_jobs "
-                        "FROM job_sources s WHERE s.provider != 'manual' ORDER BY s.id DESC")
+                        "FROM job_sources s WHERE s.provider != 'manual' ORDER BY s.id DESC LIMIT 500")
 
     @app.get("/api/providers")
     def providers(s: dict = Depends(viewer)) -> list:
@@ -378,6 +378,27 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
             except HTTPException:
                 rejected.append(line[:100])
         return {"added": added, "queued": queued, "rejected": rejected}
+
+    @app.post("/api/admin/sources/import-catalog")
+    def import_source_catalog(body: dict, s: dict = Depends(admin)) -> dict:
+        from ..discovery.catalog import CatalogError, import_catalog
+        try:
+            limit = int(body.get("limit", 500))
+        except (TypeError, ValueError):
+            raise HTTPException(400, "limit must be a number")
+        providers = body.get("providers")
+        try:
+            return import_catalog(db, limit, providers if isinstance(providers, list) else None, s["username"])
+        except CatalogError as exc:
+            raise HTTPException(502, str(exc))
+
+    @app.get("/api/admin/storage")
+    def storage_status(_s: dict = Depends(admin)) -> dict:
+        from ..discovery.catalog import ATTRIBUTION, db_bytes, db_cap_bytes
+        used, cap = db_bytes(db), db_cap_bytes()
+        return {"used_bytes": used, "cap_bytes": cap, "full": used >= cap, "attribution": ATTRIBUTION,
+                "open_jobs": db.one("SELECT COUNT(*) n FROM jobs WHERE status='open'")["n"],
+                "sources": db.one("SELECT COUNT(*) n FROM job_sources")["n"]}
 
     @app.post("/api/sources/discover")
     def discover_sources(body: dict, s: dict = Depends(operator)) -> dict:

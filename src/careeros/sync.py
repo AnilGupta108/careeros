@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 from .db import Database
 from .discovery.adapters import SEARCH_PROVIDERS
+from .discovery.catalog import db_full
 from .discovery.ingest import run_source
 from .util import now_iso, parse_iso
 
@@ -54,6 +55,9 @@ def sync_due(db: Database, budget: float = BUDGET_SECONDS, client=None) -> dict:
     """Refresh every enabled source that is due, oldest first, a few in parallel. Keyword-search aggregators keep the
     provider's own minimum interval (see SEARCH_PROVIDERS), so they are skipped until that window passes."""
     cfg, now, started = get_config(db), datetime.now(timezone.utc), time.monotonic()
+    if db_full(db):
+        return {"checked": 0, "synced": 0, "skipped": 0, "errors": 0, "new": 0, "updated": 0, "closed": 0, "deferred": 0,
+                "storage_full": True, "errors_detail": {}, "finished_at": now_iso()}
     sources = db.query("SELECT id, provider, tenant, last_run_at, last_status FROM job_sources WHERE enabled=1 "
                        "ORDER BY last_run_at IS NOT NULL, last_run_at")
     totals = {"checked": 0, "synced": 0, "skipped": 0, "errors": 0, "new": 0, "updated": 0, "closed": 0, "deferred": 0}
@@ -93,6 +97,18 @@ def sync_due(db: Database, budget: float = BUDGET_SECONDS, client=None) -> dict:
     return {**totals, "errors_detail": dict(list(errors.items())[:10]), "finished_at": now_iso()}
 
 
+def auto_seed(db: Database) -> int:
+    """A fresh install has no sources, so import the largest open boards once. Disable with CAREEROS_AUTO_SEED=0."""
+    import os
+    from .discovery.catalog import CatalogError, import_catalog
+    if os.environ.get("CAREEROS_AUTO_SEED", "1") == "0" or db.one("SELECT 1 FROM job_sources WHERE provider != 'manual' LIMIT 1"):
+        return 0
+    try:
+        return import_catalog(db, int(os.environ.get("CAREEROS_AUTO_SEED_COUNT", "500")), None, "system")["added"]
+    except (CatalogError, ValueError):
+        return 0
+
+
 def live_sync(db: Database, payload: dict | None = None) -> dict:
     """Worker handler: sweep due sources, then rescore and prepare packs only when something changed."""
     from .autopilot import prepare_matches
@@ -100,7 +116,10 @@ def live_sync(db: Database, payload: dict | None = None) -> dict:
     cfg = get_config(db)
     if not cfg["enabled"] and not (payload or {}).get("force"):
         return {"disabled": True}
+    seeded = auto_seed(db)
     result = sync_due(db)
+    if seeded:
+        result["auto_seeded"] = seeded
     if result["new"] or result["updated"]:
         result["rescored"] = rescore_all(db)
     if result["new"]:

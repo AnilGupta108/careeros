@@ -1,0 +1,91 @@
+# How to update CareerOS after a code change
+
+Railway builds from the `careeros` branch of `AnilGupta108/careeros`. Pushing to that branch redeploys the live app automatically.
+
+Live app: https://careeros-production-5706f1d7.up.railway.app
+
+## Every time you change code
+
+Run these in `d:\anilgupta\wing2` (PowerShell).
+
+1. Check the JavaScript you edited:
+
+   ```powershell
+   node --check src\careeros\static\pages.js
+   ```
+
+2. Run the tests (all must pass):
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m pytest -q
+   ```
+
+3. Check you are on the right branch and see what changed:
+
+   ```powershell
+   git branch --show-current
+   git status --short
+   ```
+
+   The branch must be `careeros`, not `main`.
+
+4. Commit only the files you changed. Never use `git add .`, and never add `.vscode/`, `data/`, `.env`, `secret.key` or any `*.db` file:
+
+   ```powershell
+   git add src tests docs UPDATES.md
+   git commit -m "Describe the change"
+   ```
+
+5. Push:
+
+   ```powershell
+   git push origin careeros
+   ```
+
+   If Git says the remote has work you do not have, run `git pull --no-rebase origin careeros`, fix conflicts, run the tests again, then push.
+
+6. Wait about 1-2 minutes, then check the live app:
+
+   ```powershell
+   curl.exe -s https://careeros-production-5706f1d7.up.railway.app/api/health
+   ```
+
+   You should see `"ok":true` and `"worker_alive":true`.
+
+7. Hard-refresh the browser (Ctrl+F5), or open a private tab on your phone. Old scripts can be cached.
+
+## What stays the same after a deploy
+
+- Data and credentials live on the Railway volume at `/data` (database and `secret.key`). A redeploy does not erase them.
+- Never delete or replace the volume or `secret.key`, or saved keys become unreadable.
+- Keys and secrets are entered only inside the app (Cloud and AI pages). They are never put in code, in Git or in chat.
+
+## If a deploy fails
+
+1. Open Railway, then the `careeros` service, then Deployments, and read the Build and Deploy logs.
+2. Fix the code, then repeat steps 1-6.
+3. To go back, revert the commit and push:
+
+   ```powershell
+   git revert HEAD
+   git push origin careeros
+   ```
+
+## Environment variables (Railway, service Variables)
+
+| Variable | Value |
+| --- | --- |
+| `CAREEROS_HOME` | `/data` |
+| `CAREEROS_SECURE_COOKIES` | `1` |
+| `CAREEROS_MAIL_REDIRECT_BASE` | the live URL above |
+
+Changing a variable in Railway redeploys the service.
+
+## Keep notes of each change
+
+Add one line per change under this heading.
+
+### Change log
+
+- 2026-12-30: Admin/User sign-in tabs and mobile-friendly login.
+- 2026-12-30: Appearance & device settings page (theme, mode, density, accessibility, presets).

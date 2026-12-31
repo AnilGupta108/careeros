@@ -1757,6 +1757,24 @@ PAGES.resumes = async () => {
 };
 
 // ---------- Sources ----------
+// Admin-only: load thousands of public company boards from an open directory, within the storage limit.
+function catalogCard(refresh) {
+  const count = h("select", { "aria-label": "How many boards" }, [["200", "200 largest boards"], ["500", "500 boards"], ["1000", "1,000 boards"], ["3000", "3,000 boards"], ["10000", "10,000 boards"]].map(([v, t]) => h("option", { value: v }, t)));
+  count.value = "500";
+  const info = h("p", { class: "mute", style: "margin:0 0 10px" }, "Checking storage…");
+  api("/api/admin/storage").then((s) => {
+    const mb = (n) => (n / 1048576).toFixed(0);
+    info.textContent = `${s.open_jobs.toLocaleString()} open jobs from ${s.sources.toLocaleString()} sources. Storage ${mb(s.used_bytes)} of ${mb(s.cap_bytes)} MB${s.full ? " — full: syncing is paused until you free space or raise CAREEROS_MAX_DB_MB" : ""}. ${s.attribution}.`;
+  }).catch(() => { info.textContent = "Storage status unavailable."; });
+  const go = async () => {
+    const r = await act(() => post("/api/admin/sources/import-catalog", { limit: Number(count.value) }));
+    if (r) { toast(`${r.added} boards added (${r.already_present} already present, ${r.available} available). Jobs load in the background.`); refresh(); }
+  };
+  return h("div", { class: "card adv", style: "margin-bottom:16px" }, h("h3", {}, "Import company boards (bulk job catalogue)"), info,
+    h("p", { class: "mute", style: "margin:0 0 10px" }, "Adds the largest public Greenhouse, Lever, Ashby, Workable, SmartRecruiters and Recruitee boards. Each board is polled politely and jobs are scored in the background."),
+    h("div", { class: "row" }, count, h("button", { class: "btn pri", onclick: go }, "Import boards")));
+}
+
 PAGES.sources = async () => {
   const [src, provs] = await Promise.all([api("/api/sources"), api("/api/providers")]);
   const bulk = h("textarea", { placeholder: "One per line: careers pages, ATS links, provider:tenant, or job searches\nhttps://www.figma.com/careers/\nlever:palantir\nhimalayas:python developer@India\nremoteok:python developer@India\nstartupjobs:python developer@in\nremotive:fastapi\njobicy:machine learning\narbeitnow:all" });
@@ -1775,6 +1793,7 @@ PAGES.sources = async () => {
       h("p", { class: "mute", style: "margin:0 0 10px" }, "Fetches only that one public page and looks for supported ATS links (Greenhouse, Lever, Ashby, SmartRecruiters, Workable, Recruitee)."),
       h("div", { class: "grid g2" }, careerUrl, company), h("button", { class: "btn pri", style: "margin-top:10px", onclick: scan }, "Scan page")),
     h("div", { class: "card", style: "margin-bottom:16px" }, h("h3", {}, "Add sources in bulk"), bulk, h("button", { class: "btn pri", style: "margin-top:10px", onclick: async () => { const r = await act(() => post("/api/sources/bulk", { text: bulk.value })); if (r) { toast(`${r.added} added, ${r.queued || 0} careers pages queued for scanning, ${r.rejected.length} rejected`); refresh(); } } }, "Add")),
+    state.user.role === "admin" ? catalogCard(refresh) : null,
     h("div", { class: "card" }, src.length ? table([{ label: "Provider", render: (s) => tag(s.provider) }, { label: "Tenant", key: "tenant" }, { label: "Open jobs", key: "open_jobs" }, { label: "Status", render: (s) => tag(s.last_status || "never run", s.last_status === "ok" ? "good" : s.last_status === "error" ? "bad" : "") },
       { label: "Last run", render: (s) => ago(s.last_run_at) }, { label: "On", render: (s) => toggle(!!s.enabled, (v) => act(() => patch(`/api/sources/${s.id}`, { enabled: v }))) },
       { label: "", render: (s) => h("div", { class: "row" }, h("button", { class: "btn sm", onclick: () => act(() => post(`/api/sources/${s.id}/run`), "Queued") }, "Run"), h("button", { class: "btn sm ghost bad", onclick: async () => { if (await confirmBox("Delete this source?", "Delete", true) && await act(() => del(`/api/sources/${s.id}`))) refresh(); } }, "Delete")) }], src) : empty("No sources", "Paste careers pages, job board links, or searches above.")));

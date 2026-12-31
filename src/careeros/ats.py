@@ -17,7 +17,7 @@ from .profile import DATE_RANGE, EMAIL, GITHUB, LINKEDIN
 PHONE = re.compile(r"(?<![\w@])\+?\(?\d[\d\s().-]{6,16}\d(?!\w)")
 
 # A resume under MIN_WORDS reads as thin to recruiters and parsers, so depth is scored (a full score at MIN_WORDS or more).
-MIN_WORDS = 350
+MIN_WORDS = 360
 WEIGHTS = {"keyword_match": 36, "skills_coverage": 13, "title_match": 13, "section_completeness": 13,
            "date_consistency": 5, "parse_integrity": 10, "content_depth": 10}
 LABELS = {"keyword_match": "Keyword match", "skills_coverage": "Skills coverage", "title_match": "Job title match",

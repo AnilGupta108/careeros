@@ -33,7 +33,7 @@ FEATURE_LABELS = {"apply_all": "Applying several suggestions at once", "ai_polis
                   "compare": "Version compare", "heatmap": "Keyword heatmap", "cover": "Matching cover letter"}
 CONTACT_RANK = {"email": 0, "phone": 1, "linkedin": 2, "github": 3}
 MAX_BULLETS, MAX_EXPERIENCES, MAX_PROJECTS, MAX_SKILLS = 5, 5, 3, 24
-WORD_TIERS = (350, 380, 400, 420)
+WORD_TIERS = (360, 380, 400, 420)
 TARGET_WORDS = ats.MIN_WORDS + 25  # margin: the PDF text a parser reads can count slightly fewer words than the editor copy
 MAX_SKILLS_EXPANDED = 40
 SECTION_RANK = {"experience": 0, "project": 1, "education": 2}
@@ -305,6 +305,86 @@ def _long_summary(db: Database, job: dict | None, content: dict, facts: list[dic
     return candidate if validate_resume(db, {"summary": candidate})["valid"] else None
 
 
+def _grounded(db: Database, bullet: dict) -> bool:
+    return validate_resume(db, {"sections": [{"title": "x", "bullets": [bullet]}]})["valid"]
+
+
+def _join(names: list[str]) -> str:
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def elaborate(db: Database, content: dict, job: dict | None, facts: list[dict], kw: dict, enough) -> list[str]:
+    """Last resort when every verified bullet is already used: restate verified facts in complete sentences (role scope,
+    tools per role, a skills line, fit with the posting). Every sentence cites the facts it came from and must pass
+    the same grounding check as hand-written bullets, so no number or skill is ever introduced."""
+    notes: list[str] = []
+    by_id = {f["id"]: f for f in facts}
+    skill_facts = [f for f in facts if f["kind"] == "skill"]
+
+    def tools_in(fact: dict) -> list[dict]:
+        text = f"{fact['subject']} {fact['body']}"
+        return [f for f in skill_facts if mentions(text, f["subject"])]
+
+    def push(section: dict, text: str, ids: list[int]) -> bool:
+        bullet = {"text": text, "fact_ids": list(dict.fromkeys(ids))}
+        if _bullet_key(text) in {_bullet_key(b["text"]) for b in section["bullets"]} or not _grounded(db, bullet):
+            return False
+        section["bullets"].append(bullet)
+        notes.append("Wrote a verified sentence")
+        return True
+
+    for sec in content.get("sections", []):
+        fact = by_id.get(sec.get("fact_id"))
+        if not fact or sec.get("kind") not in ("experience", "project"):
+            continue
+        used = tools_in(fact)
+        if not used:
+            continue
+        names = [display(f["subject"]) for f in used[:6]]
+        if sec["kind"] == "experience" and sec.get("title") and sec.get("org") and sec.get("dates"):
+            text = f"Held the {sec['title']} role at {sec['org']} ({sec['dates']}), working hands-on with {_join(names)}."
+        elif sec["kind"] == "project":
+            text = f"Built {sec['title']} using {_join(names)}."
+        else:
+            continue
+        push(sec, text, [fact["id"]])
+        if enough():
+            return notes
+
+    comp = next((s_ for s_ in content["sections"] if s_.get("kind") == "list" and s_.get("title") == "Core competencies"), None)
+    if comp is None:
+        comp = {"kind": "list", "title": "Core competencies", "bullets": []}
+    ranked = _skill_order(skill_facts, kw)
+    for i in range(0, len(ranked), 4):
+        chunk = ranked[i:i + 4]
+        push(comp, f"Hands-on with {_join([display(f['subject']) for f in chunk])}.", [f["id"] for f in chunk])
+    wanted = [t for t in kw.get("required", []) + kw.get("nice", [])]
+    hit = [f for f in ranked if any(canon(f["subject"]) == canon(t) or mentions(f["subject"], t) for t in wanted)]
+    title = ats.clean_title((job or {}).get("title", ""))
+    if hit and title:
+        push(comp, f"Verified skills that match the {title} posting: {_join([display(f['subject']) for f in hit[:8]])}.", [f["id"] for f in hit[:8]])
+    if comp["bullets"] and comp not in content["sections"]:
+        content["sections"].append(comp)
+    if enough():
+        return notes
+
+    for sec in content.get("sections", []):
+        if sec.get("kind") == "education" and sec.get("fact_id") in by_id and sec.get("title") and sec.get("org"):
+            when = f" ({sec['dates']})" if sec.get("dates") else ""
+            push(sec, f"Completed {sec['title']} at {sec['org']}{when}.", [sec["fact_id"]])
+    if enough():
+        return notes
+
+    for sec in content.get("sections", []):
+        fact = by_id.get(sec.get("fact_id"))
+        if not fact or sec.get("kind") != "experience" or not sec.get("org"):
+            continue
+        for f in tools_in(fact):
+            if push(sec, f"Applied {display(f['subject'])} at {sec['org']} as {sec['title']}.", [fact["id"]]) and enough():
+                return notes
+    return notes
+
+
 def expand_content(db: Database, content: dict, job: dict | None, facts: list[dict], kw: dict, target: int = TARGET_WORDS) -> list[str]:
     """Grow a thin resume toward `target` words using ONLY verified facts: unused bullets, further roles and projects,
     education, remaining skills, then a fuller summary. Stops as soon as the target is met; never invents text."""
@@ -372,6 +452,9 @@ def expand_content(db: Database, content: dict, job: dict | None, facts: list[di
         if enough():
             return notes
     if fill(8):
+        return notes
+    notes += elaborate(db, content, job, facts, kw, enough)
+    if enough():
         return notes
     summary = _long_summary(db, job, content, facts, kw)
     if summary and summary["text"] != (content.get("summary") or {}).get("text") and len(summary["text"]) > len((content.get("summary") or {}).get("text", "")):

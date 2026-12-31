@@ -42,17 +42,17 @@ def seed_rich(db):
 def test_thin_resume_is_flagged_and_never_padded_with_invented_text(db):
     job = seed(db)
     b = studio.build(db, ADMIN, job["id"], "jake", False)
-    assert b["report"]["stats"]["words"] < 350
+    assert b["report"]["stats"]["words"] < 360
     assert any(c["id"] == "words" and c["level"] != "ok" for c in b["report"]["checks"])
     assert any(c["id"] == "content_depth" and c["score"] < 100 for c in b["report"]["components"])
     assert "Rust" not in rr.render_text(b["layout"], "jake")
 
 
-def test_optimise_grows_to_350_words_and_95_from_verified_facts(db):
+def test_optimise_grows_to_360_words_and_95_from_verified_facts(db):
     job = seed_rich(db)
     b = studio.build(db, ADMIN, job["id"], "jake", False)
     full = studio.optimise(db, ADMIN, b["id"], ["Rust", "AWS"])
-    assert full["build"]["report"]["stats"]["words"] >= 350
+    assert full["build"]["report"]["stats"]["words"] >= 360
     assert full["build"]["report"]["stats"]["pages"] == 1
     assert full["after"] >= 95 and full["target_met"]
 

@@ -219,7 +219,7 @@ function stRail(b) {
   const st = rep.stats || {};
   const health = h("div", { class: "card st-checks" },
     h("div", { class: "card-h" }, h("h3", {}, icon("shield"), "Recruiter checks"), h("span", { class: "mono mute" }, `${checks.length - issues.length}/${checks.length} pass`)),
-    h("div", { class: "st-stats" }, [["Pages", st.pages], ["Words", st.words == null ? null : `${st.words}/350`], ["Bullets", st.bullets], ["With numbers", st.quantified]].map(([l, v]) => h("div", {}, h("span", { class: "l" }, l), h("b", { class: "mono" }, v ?? "–")))),
+    h("div", { class: "st-stats" }, [["Pages", st.pages], ["Words", st.words == null ? null : `${st.words}/360`], ["Bullets", st.bullets], ["With numbers", st.quantified]].map(([l, v]) => h("div", {}, h("span", { class: "l" }, l), h("b", { class: "mono" }, v ?? "–")))),
     h("ul", { class: "st-checklist" }, [...issues, ...checks.filter((c) => c.level === "ok")].map((c) => h("li", { class: "lvl-" + c.level }, h("i", { "aria-hidden": "true" }),
       h("div", {}, h("span", {}, c.label), c.detail ? h("small", {}, c.detail) : null)))),
     (rep.integrity || []).length ? h("details", { class: "st-integrity" }, h("summary", {}, "Parse integrity (PDF and Word round-trip)"),

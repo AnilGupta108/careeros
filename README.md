@@ -4,12 +4,34 @@ CareerOS is a local-first career operations platform. It discovers jobs from con
 
 ## Run on Windows
 
+**One click:** unzip the folder anywhere and double-click **`RunSetup.bat`**. It:
+
+1. finds Python 3.12/3.13 (or 3.11+), or installs Python 3.12 for your user (winget, else python.org; no admin rights);
+2. creates `.venv` (and rebuilds one copied from another PC);
+3. installs CareerOS and its dependencies;
+4. picks a free port if 8765 is busy (remembered in `data\port.txt`);
+5. starts CareerOS, checks its health and opens `http://127.0.0.1:8765`;
+6. adds a **CareerOS** desktop shortcut.
+
+On first run, create the administrator account in the browser. Running `RunSetup.bat` again is safe: it only reinstalls when
+`pyproject.toml` changed or the folder moved. The log is in `data\logs\setup.log`.
+
+| File | Use |
+|---|---|
+| `RunSetup.bat` | Set up (first time, after updating the code, or to repair) and start |
+| `START-CAREEROS.bat` / desktop shortcut | Start and open the browser |
+| `STOP-CAREEROS.bat` | Stop the background server |
+| `HEALTH-CHECK.bat` | Show environment and server status |
+| `BACKUP-CAREEROS.bat` | Back up the database |
+
+When sharing the folder as a zip, leave out `data\` (your database and `secret.key`) and `.venv\`; setup recreates both.
+
+Manual alternative:
+
 ```powershell
 cd D:\path\to\careeros
 .\.venv\Scripts\python.exe -m careeros serve
 ```
-
-Open `http://127.0.0.1:8765`. On first run, create the local administrator account. Python 3.11 or newer is required.
 
 ## Deploy on Railway
 

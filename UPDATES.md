@@ -8,6 +8,8 @@ Live app: https://careeros-production-5706f1d7.up.railway.app
 
 Run these in `d:\anilgupta\wing2` (PowerShell).
 
+0. To run the changed code on this PC, double-click `RunSetup.bat`, or `STOP-CAREEROS.bat` then `START-CAREEROS.bat`. Setup only reinstalls dependencies when `pyproject.toml` changed.
+
 1. Check the JavaScript you edited:
 
    ```powershell
@@ -94,3 +96,4 @@ Add one line per change under this heading.
 - 2026-12-31: Resume Studio "Fix everything → 90+": one-click apply of all suggestions plus attested confirmation of missing skills; reaches 90–100 only when your confirmed skills cover the posting.
 - 2026-12-31: Per-user data isolation: each account sees only its own profile facts, resumes, Studio builds, applications, scores, contacts, outreach, chat and preferences. Admin "View as" (Users page) is read-only and audited. Jobs, sources, AI/cloud keys stay shared and admin-managed. Database migration 9 runs automatically on deploy.
 - 2026-12-31: Fixed the crash after the isolation deploy: the volume was full, so migration 9 could not run. Added start-up compaction, a volume-aware catalogue cap, a WAL size limit, streamed (low-memory) rescoring, and per-user scores are rebuilt in the background after the upgrade.
+- 2026-12-31: One-click local setup: `RunSetup.bat` installs Python if missing, (re)builds `.venv`, installs dependencies, picks a free port, starts CareerOS, opens the browser and adds a desktop shortcut.

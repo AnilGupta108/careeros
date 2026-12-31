@@ -2,7 +2,7 @@ param([switch]$NoBrowser)
 . "$PSScriptRoot\common.ps1"
 Set-Location $Root
 
-if (-not (Test-Path $VenvPy)) { Write-Host "Not installed. Run INSTALL-CAREEROS.bat first." -ForegroundColor Red; exit 1 }
+if (-not (Test-Path $VenvPy)) { Write-Host "Not installed. Run RunSetup.bat first." -ForegroundColor Red; exit 1 }
 
 if (Test-Health) {
     Write-Host "CareerOS is already running at $Url"

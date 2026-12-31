@@ -1,5 +1,6 @@
 "use strict";
-// "Appearance & device": per-device preferences stored by prefs.js. Every control applies instantly; nothing here talks to the server.
+// "Appearance & device": personal preferences stored by prefs.js. Every control applies instantly; prefs.js keeps a copy on this device
+// and syncs it to the signed-in account. Match weights are the one exception: they are workspace matching preferences (/api/prefs).
 const shortcutRows = () => [[[MOD_KEY], "Search pages and actions"], [["?"], "Show this cheat sheet"], [["g", "h"], "Go to Command center"], [["g", "j"], "Go to Jobs"],
   [["g", "i"], "Go to Approvals"], [["g", "p"], "Go to Pipeline"], [["g", "r"], "Go to Resumes"], [["g", "a"], "Go to Appearance & device"], [["Esc"], "Close dialogs and the menu"]];
 const shortcutList = (rows) => h("dl", { class: "ms-keys" }, rows.map(([keys, label]) => [h("dt", {}, keys.map((k, i) => [i ? h("span", { class: "mute" }, "then") : null, h("span", { class: "kbd" }, k)])), h("dd", {}, label)]));
@@ -23,10 +24,12 @@ PAGES.mysettings = async () => {
   const showSaved = (ok, quiet) => {
     clearTimeout(savedT);
     saved.dataset.state = ok ? (quiet ? "ok" : "flash") : "fail";
-    saved.replaceChildren(icon(ok ? "check" : "alert"), h("span", {}, ok ? (quiet ? "All changes saved on this device" : "Saved") : "Not saved: browser storage is blocked, so changes last only until this tab closes"));
+    const st = P.syncState(), quietText = { ok: "Synced to your account", pending: "Saving to your account…", fail: "Saved on this device · account sync failed, will retry on next change", off: "Saved on this device" }[st];
+    saved.replaceChildren(icon(ok ? (quiet && st === "fail" ? "alert" : "check") : "alert"), h("span", {}, ok ? (quiet ? quietText : "Saved") : "Not saved: browser storage is blocked, so changes last only until this tab closes"));
     if (ok && !quiet) savedT = setTimeout(() => showSaved(true, true), 1600);
   };
   showSaved(true, true);
+  syncs.push(() => { if (saved.dataset.state === "ok") showSaved(true, true); }); // account sync finished or failed in the background
   const set = (patch, msg) => { showSaved(P.set(patch)); if (msg) say(msg); };
   let uid = 0;
   const searchable = []; // { el, text }
@@ -135,14 +138,14 @@ PAGES.mysettings = async () => {
 
   const fileIn = h("input", { type: "file", accept: "application/json,.json", hidden: true, "aria-label": "Import settings file", onchange: async () => {
     const f = fileIn.files[0]; fileIn.value = ""; if (!f) return;
-    try { if (f.size > 8192) throw new Error("That file is too large to be a CareerOS settings export."); toast(`Imported ${P.importJson(await f.text())} settings`); showSaved(true); say("Settings imported"); }
+    try { if (f.size > 16384) throw new Error("That file is too large to be a CareerOS settings export."); toast(`Imported ${P.importJson(await f.text())} settings`); showSaved(true); say("Settings imported"); }
     catch (e) { toast(e.message, true); }
   } });
   const doExport = () => {
     const a = h("a", { href: URL.createObjectURL(new Blob([P.exportJson()], { type: "application/json" })), download: "careeros-settings.json" });
     document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); say("Settings exported");
   };
-  const doReset = async () => { if (await confirmBox("Reset all Appearance & device settings on this browser to their defaults?", "Reset", true)) { P.reset(); showSaved(true); say("Settings reset to defaults"); toast("Settings reset to defaults"); } };
+  const doReset = async () => { if (await confirmBox("Reset all Appearance & device settings to their defaults? This also resets them on your other devices. Saved job views are kept.", "Reset", true)) { P.reset(); showSaved(true); say("Settings reset to defaults"); toast("Settings reset to defaults"); } };
 
   const wide = (label, hint, node, keywords) => { const el = row(label, hint, node, keywords); el.classList.add("ms-wide"); return el; };
   const fmtBytes = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1073741824).toFixed(1)} GB`);
@@ -173,7 +176,93 @@ PAGES.mysettings = async () => {
   const onResize = () => { if (!root.isConnected) { removeEventListener("resize", onResize); return; } paint(); };
   addEventListener("resize", onResize);
 
-  const sections = [["presets", "Presets"], ["look", "Appearance"], ["work", "Workspace"], ["a11y", "Accessibility"], ["region", "Regional"], ["privacy", "Privacy"], ["device", "Device"], ["data", "Data"]];
+  // Identity: free-text labels saved when the field is committed (blur / Enter), never on every keystroke.
+  const textFor = (key, label, placeholder) => {
+    const inp = h("input", { type: "text", maxlength: 40, "aria-label": label, placeholder, autocomplete: "off",
+      onchange: () => set({ [key]: inp.value.trim() }, inp.value.trim() ? `${label} saved` : `${label} cleared`),
+      onkeydown: (e) => { if (e.key === "Enter") inp.blur(); } });
+    syncs.push(() => { if (document.activeElement !== inp) inp.value = P.get(key); });
+    return inp;
+  };
+
+  // Navigation: pin, hide and reorder sidebar pages. Locked pages cannot be hidden so settings stay reachable.
+  const navBox = h("div", { class: "nav-ed" });
+  let navFocus = null;
+  const drawNav = () => {
+    const hidden = P.get("navHidden"), pinned = P.get("navPinned");
+    const groups = NAV.map(([g, items]) => [g, [...items].sort((a, b) => P.navRank(a[0]) - P.navRank(b[0]))]);
+    const flat = () => groups.flatMap(([, items]) => items.map(([id]) => id));
+    const move = (gi, i, d) => { const items = groups[gi][1], j = i + d; [items[i], items[j]] = [items[j], items[i]]; navFocus = `${items[j][0]}:${d}`; set({ navOrder: flat() }, `${items[j][1]} moved ${d < 0 ? "up" : "down"}`); };
+    const flip = (key, list, id, label, max) => { if (!list.includes(id) && max && list.length >= max) { toast(`You can pin up to ${max} pages`, true); return; } navFocus = `${id}:${key}`; set({ [key]: list.includes(id) ? list.filter((x) => x !== id) : [...list, id] }, label); };
+    navBox.replaceChildren(...groups.map(([g, items], gi) => h("div", { class: "nav-ed-g" }, h("div", { class: "nav-ed-h" }, g),
+      h("ul", { class: "lay-list" }, items.map(([id, label], i) => {
+        const isH = hidden.includes(id), isP = pinned.includes(id), locked = P.NAV_LOCKED.includes(id);
+        return h("li", { class: "lay-item" + (isH ? " off" : "") },
+          h("div", { class: "lay-move" },
+            h("button", { class: "btn ghost sm icon-btn", type: "button", "data-k": `${id}:-1`, disabled: i === 0, "aria-label": `Move ${label} up`, onclick: () => move(gi, i, -1) }, icon("arrowUp")),
+            h("button", { class: "btn ghost sm icon-btn", type: "button", "data-k": `${id}:1`, disabled: i === items.length - 1, "aria-label": `Move ${label} down`, onclick: () => move(gi, i, 1) }, icon("arrowDown"))),
+          h("div", { class: "lay-x" }, h("b", {}, icon(id), label), isP ? tag("Pinned", "good") : null, isH ? tag("Hidden") : null),
+          h("div", { class: "row nav-ed-a" },
+            h("button", { class: "btn ghost sm icon-btn" + (isP ? " on" : ""), type: "button", "data-k": `${id}:navPinned`, "aria-pressed": String(isP), disabled: isH, title: isP ? "Unpin" : "Pin to top",
+              "aria-label": `${isP ? "Unpin" : "Pin"} ${label}`, onclick: () => flip("navPinned", pinned, id, `${label} ${isP ? "unpinned" : "pinned"}`, 8) }, icon("pin")),
+            h("button", { class: "btn ghost sm icon-btn", type: "button", "data-k": `${id}:navHidden`, "aria-pressed": String(isH), disabled: locked, title: locked ? "Always shown" : isH ? "Show" : "Hide",
+              "aria-label": `${isH ? "Show" : "Hide"} ${label}`, onclick: () => flip("navHidden", hidden, id, `${label} ${isH ? "shown" : "hidden"}`) }, icon(isH ? "eyeOff" : "eye"))));
+      })))));
+    if (navFocus) { const k = navFocus, [fid, fd] = k.split(":"); navFocus = null; let b = navBox.querySelector(`[data-k="${k}"]`); if ((!b || b.disabled) && /^-?1$/.test(fd)) b = navBox.querySelector(`[data-k="${fid}:${-fd}"]`); if (b && !b.disabled) b.focus(); }
+  };
+  syncs.push(drawNav);
+
+  // Jobs list defaults.
+  const chipNames = { strong: "Strong fit", remote: "Remote", new: "New 24h", hide: "Hide filtered-out" };
+  const chipBox = h("div", { class: "row wt-chips" }, P.JOB_CHIPS.map((id) => {
+    const sw = toggle(P.get("jobsChips").includes(id), (on) => set({ jobsChips: P.JOB_CHIPS.filter((c) => (c === id ? on : P.get("jobsChips").includes(c))) }, `${chipNames[id]} chip ${on ? "shown" : "hidden"}`));
+    sw.setAttribute("aria-label", `Show ${chipNames[id]} chip`);
+    syncs.push(() => { const on = P.get("jobsChips").includes(id); sw.classList.toggle("on", on); sw.setAttribute("aria-checked", String(on)); });
+    return h("label", { class: "lay-c", onclick: (e) => { if (!e.target.closest(".sw")) sw.click(); } }, sw, h("span", {}, chipNames[id]));
+  }));
+  const viewSel = h("select", { "aria-label": "Default view", onchange: () => set({ jobsView: viewSel.value }, `Default view: ${viewSel.selectedOptions[0].textContent}`) });
+  syncs.push(() => {
+    const own = Object.entries(P.get("jobViews"));
+    viewSel.replaceChildren(...Object.entries(JOB_VIEWS).map(([id, v]) => h("option", { value: id }, v.name)), ...own.map(([id, v]) => h("option", { value: id }, `${v.name} (saved)`)));
+    viewSel.value = [...viewSel.options].some((o) => o.value === P.get("jobsView")) ? P.get("jobsView") : "best";
+  });
+
+  // Match weights are workspace matching preferences on the server: saving rescores every job.
+  const WEIGHT_DEFAULTS = { skills: 55, title: 20, location: 15, salary: 10, experience: 15, freshness: 5, timezone: 5 };
+  const WEIGHT_LABELS = { skills: "Skills (verified facts)", title: "Title", location: "Location", salary: "Salary", experience: "Experience", freshness: "Freshness", timezone: "Timezone" };
+  const wBox = h("div", { class: "wt" }, h("p", { class: "mute small" }, "Loading your weights…"));
+  (async () => {
+    let p;
+    try { p = await api("/api/prefs"); } catch (e) { wBox.replaceChildren(h("p", { class: "mute small" }, `Could not load matching preferences: ${e.message}`)); return; }
+    const w = { ...WEIGHT_DEFAULTS, ...(p.weights || {}) }, ro = !canWrite(), outs = {}, ins = {};
+    const total = h("span", { class: "wt-total" });
+    const draw = () => {
+      const sum = Object.values(w).reduce((a, b) => a + b, 0);
+      Object.keys(w).forEach((k) => { ins[k].value = w[k]; outs[k].textContent = `${w[k]} · ${sum ? Math.round((w[k] / sum) * 100) : 0}%`; });
+      total.textContent = sum ? `Shares add up to 100% of the score` : "At least one weight must be above 0";
+      saveB.disabled = ro || !sum;
+    };
+    const saveB = h("button", { class: "btn pri", type: "button", onclick: async () => {
+      saveB.disabled = true;
+      try { const r = await put("/api/prefs", { ...p, weights: { ...w } }); p = { ...p, weights: { ...w } }; toast(`Weights saved · ${r.rescored} jobs rescored`); say("Match weights saved"); }
+      catch (e) { toast(e.message, true); }
+      draw();
+    } }, icon("check"), "Save & rescore");
+    const resetB = h("button", { class: "btn ghost", type: "button", disabled: ro, onclick: () => { Object.assign(w, WEIGHT_DEFAULTS); draw(); say("Weights reset; save to apply"); } }, icon("reset"), "Reset to defaults");
+    wBox.replaceChildren(
+      ...Object.keys(WEIGHT_DEFAULTS).map((k) => {
+        const id = "wt-" + k;
+        ins[k] = h("input", { type: "range", id, min: 0, max: 100, step: 5, disabled: ro, oninput: () => { w[k] = +ins[k].value; draw(); } });
+        outs[k] = h("output", { for: id, class: "wt-v" });
+        return h("div", { class: "wt-row" }, h("label", { for: id }, WEIGHT_LABELS[k]), ins[k], outs[k]);
+      }),
+      h("div", { class: "row wt-foot" }, total, h("span", { style: "flex:1" }), resetB, saveB),
+      h("p", { class: "mute small" }, ro ? "Viewers can see but not change match weights." : "Hard limits (location, remote, work authorisation, excluded companies) still apply whatever the weights."));
+    draw();
+  })();
+
+  const sections = [["presets", "Presets"], ["look", "Appearance"], ["identity", "Identity"], ["work", "Workspace"], ["nav", "Navigation"], ["home", "Command center"], ["jobs", "Jobs list"], ["weights", "Match weights"],
+    ["a11y", "Accessibility"], ["region", "Regional"], ["privacy", "Privacy"], ["device", "Device"], ["data", "Data"]];
   const rail = h("nav", { class: "ms-rail", "aria-label": "Settings sections" }, sections.map(([id, t]) =>
     h("button", { type: "button", class: "ms-ri", onclick: () => { const el = $("#ms-" + id); if (el) { if (el.hidden) { q.value = ""; filter(); } el.scrollIntoView({ block: "start" }); el.focus({ preventScroll: true }); } } }, t)));
 
@@ -194,7 +283,7 @@ PAGES.mysettings = async () => {
   const locales = P.LOCALES.map((l) => [l, l === "auto" ? "Browser default" : (() => { try { return `${new Intl.DisplayNames(["en"], { type: "language", languageDisplay: "standard" }).of(l)} (${l})`; } catch { return l; } })()]);
   const money = P.CURRENCIES.map((c) => [c, c]);
   const root = h("div", { class: "ms" }, live,
-    pageHead("Appearance & device", "Make CareerOS comfortable for you. Preferences are saved in this browser only; they never leave your device or change your account."),
+    pageHead("Appearance & device", "Make CareerOS yours. Preferences apply instantly and follow your account to every device; nothing here changes what you can access."),
     h("div", { class: "ms-bar" }, h("label", { class: "ms-search" }, icon("search"), q), saved),
     h("div", { class: "ms-grid" }, rail, h("div", { class: "ms-main" },
       h("section", { class: "ms-presets", id: "ms-presets", tabindex: "-1", "aria-label": "Quick presets" }, h("div", { class: "ms-pl" }, "Quick presets"), h("div", { class: "ms-pg" }, presetBtns)),
@@ -206,6 +295,10 @@ PAGES.mysettings = async () => {
         row("Accent colour", "Only colours with readable contrast are available.", swatches, "color"),
         row("Density", "Compact fits more on screen.", segmented("density", [["comfortable", "Comfortable"], ["compact", "Compact"]], "Density")),
         row("Text size", "Scales the whole interface.", segmented("fontScale", [[90, "90%"], [100, "100%"], [112, "112%"], [125, "125%"]], "Text size", (t) => `Text size: ${t}`), "font zoom scale")),
+      card("identity", "Identity", "user", "How you and your workspace are named on screen. Useful for screenshots and demos.",
+        row("Display name", "Shown in the sidebar and greeting instead of your sign-in name.", textFor("displayName", "Display name", "e.g. Alex"), "name nickname greeting"),
+        row("Workspace name", "Replaces the automatic Cloud / Local label next to your role.", textFor("workspaceName", "Workspace name", "e.g. Job search 2026"), "label workspace"),
+        row("Mask sign-in name", "When no display name is set, show your sign-in name partly hidden (an••••@…).", switchFor("maskIdentity", "Mask sign-in name", (v) => `Sign-in name ${v ? "masked" : "shown"}`), "privacy email hide")),
       card("work", "Workspace", "layers", "Mode, navigation, notifications and shortcuts.",
         row("Mode", "Simple hides advanced tools such as Email, Outreach, SQL and Audit. It only changes what is shown; access is unchanged.", segmented("mode", [["simple", "Simple"], ["advanced", "Advanced"]], "Mode")),
         row("Sidebar", "Desktop only. On small screens the menu stays a drawer.", segmented("sidebar", [["expanded", "Expanded"], ["collapsed", "Collapsed"]], "Sidebar"), "navigation menu"),
@@ -214,6 +307,17 @@ PAGES.mysettings = async () => {
         row("Keyboard shortcuts", "Single-key shortcuts and ? for the cheat sheet. Search (" + MOD_KEY + ") always works.", h("div", { class: "row" }, switchFor("shortcuts", "Keyboard shortcuts", (v) => `Keyboard shortcuts ${v ? "on" : "off"}`),
           h("button", { class: "btn sm", type: "button", onclick: shortcutSheet }, icon("cmd"), "View all")), "hotkeys keys"),
         wide("Cheat sheet preview", null, keysBox, "shortcuts keyboard keys hotkeys")),
+      card("nav", "Navigation", "list", "Pin favourite pages to the top of the sidebar, hide ones you never use and reorder each group.",
+        wide("Sidebar pages", "Hidden pages stay reachable from search (" + MOD_KEY + "). Command center and this page cannot be hidden.", navBox, "sidebar menu pin hide reorder order")),
+      card("home", "Command center", "home", "Choose which sections appear on your Command center and in what order.",
+        wide("Sections", null, homeLayoutEditor(), "layout dashboard cards order hide kpi checklist matches")),
+      card("jobs", "Jobs list", "jobs", "How the Jobs page opens.",
+        row("Jobs per page", "Fewer rows load faster on slow connections.", segmented("jobsPageSize", [[10, "10"], [25, "25"], [50, "50"], [100, "100"]], "Jobs per page", (t) => `${t} jobs per page`), "pagination rows"),
+        row("Default view", "Opened when you visit Jobs. Includes your saved views.", viewSel, "saved view filter"),
+        row("Default sort", null, selectFor("jobsSort", "Default sort", [["", "From the view"], ["score", "Best match"], ["newest", "Newest"], ["company", "Company"]]), "order"),
+        wide("Quick filter chips", "Choose which one-click filters appear above the list.", chipBox, "chips filters")),
+      card("weights", "Match weights", "target", "How much each factor counts toward a job's match score. Saved for your workspace; saving rescores every job.",
+        wide("Score components", null, wBox, "weights scoring skills salary location experience freshness timezone")),
       card("a11y", "Accessibility", "shield", "Motion and contrast for comfort and readability.",
         row("Motion", "Reduce hides animations and transitions. Auto follows your device.", segmented("motion", [["auto", "Auto"], ["reduce", "Reduce"]], "Motion"), "animation"),
         row("Contrast", "High contrast strengthens borders, muted text and focus rings.", segmented("contrast", [["normal", "Normal"], ["high", "High"]], "Contrast"))),

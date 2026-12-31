@@ -38,13 +38,16 @@ def test_sync_budget_defers_remaining_sources(db, monkeypatch):
     assert sync.sync_due(db, budget=-1)["deferred"] == 1
 
 
-def test_enqueue_is_single_flight_and_respects_toggle(db):
+def test_enqueue_is_single_flight_and_respects_toggle(db, monkeypatch):
+    monkeypatch.setenv("CAREEROS_AUTO_SEED", "0")
+    assert sync.enqueue_live_sync(db) is None  # nothing due: no empty sweep is queued
+    _source(db, "greenhouse", "a")
     assert sync.enqueue_live_sync(db) is not None
     assert sync.enqueue_live_sync(db) is None  # one already queued
     db.execute("DELETE FROM worker_jobs")
     sync.set_config(db, False, 5, "me")
     assert sync.enqueue_live_sync(db) is None
-    assert sync.get_config(db) == {"enabled": False, "interval_seconds": 30}  # never faster than 30s
+    assert sync.get_config(db) == {"enabled": False, "interval_seconds": 30}  # never faster than 30s locally
     assert sync.set_config(db, True, 10**6, "me")["interval_seconds"] == sync.MAX_INTERVAL
     assert enqueue is not None
 

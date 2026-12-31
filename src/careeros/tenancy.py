@@ -28,6 +28,7 @@ PERSONAL_TABLES = (
 # Settings keys that describe one person rather than the workspace. Stored in ``user_settings``.
 PERSONAL_SETTINGS = (
     "matching.prefs", "profile.name", "autopilot.config", "outreach.daily_cap", "outreach.seeded", "outreach.mail_user",
+    "outreach.suppressed", "ui.prefs",
 )
 
 

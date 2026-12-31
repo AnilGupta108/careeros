@@ -1,0 +1,18 @@
+# Railway service definition. See docs/DEPLOY_RAILWAY.md for the full checklist.
+# One service runs everything: the web app, one sync/scheduler thread and the general worker(s).
+# On Railway, low-resource mode is on automatically (1 worker, 1 parallel fetch, 60 seeded sources,
+# 6h per-source refresh, 300 new jobs per source per sweep, 15k open-job cap). Do not add replicas:
+# state lives in SQLite on the /data volume.
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+# Same as the Dockerfile ENTRYPOINT + CMD. Keep the entrypoint: it fixes /data ownership and drops root.
+startCommand = "/usr/local/bin/careeros-entrypoint python -m careeros serve"
+healthcheckPath = "/health"
+healthcheckTimeout = 60
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 5
+numReplicas = 1

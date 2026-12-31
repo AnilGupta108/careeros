@@ -11,6 +11,7 @@ from .db import Database
 from .util import now_iso, parse_iso
 
 STALE_LOCK_MINUTES = 15
+HEARTBEAT_STALE_SECONDS = 90  # an idle worker beats every 1-2 s; a silent one past this is reported offline
 Handler = Callable[[Database, dict], dict]
 
 
@@ -62,10 +63,12 @@ def claim(db: Database, kinds: frozenset | None = None, exclude: frozenset | Non
 
 
 def run_one(db: Database, handlers: dict[str, Handler], kinds: frozenset | None = None,
-            exclude: frozenset | None = None) -> bool:
+            exclude: frozenset | None = None, on_claim: Callable[[dict | None], None] | None = None) -> bool:
     job = claim(db, kinds, exclude)
     if not job:
         return False
+    if on_claim:
+        on_claim(job)
     try:
         handler = handlers.get(job["kind"])
         if handler is None:
@@ -83,6 +86,9 @@ def run_one(db: Database, handlers: dict[str, Handler], kinds: frozenset | None 
             backoff = _iso(datetime.now(timezone.utc) + timedelta(seconds=30 * 2 ** job["attempts"]))
             db.execute("UPDATE worker_jobs SET status='queued', last_error=?, run_after=?, locked_at=NULL WHERE id=?",
                        (message, backoff, job["id"]))
+    finally:
+        if on_claim:
+            on_claim(None)
     return True
 
 
@@ -108,6 +114,20 @@ class Worker(threading.Thread):
         self.paused = False
         self.heartbeat: str | None = None
         self.current: str | None = None
+        self.current_since: str | None = None
+
+    def _on_claim(self, job: dict | None) -> None:
+        self.current = f"{job['kind']} #{job['id']}" if job else None
+        self.current_since = now_iso() if job else None
+
+    def healthy(self) -> bool:
+        """Thread alive and either beating recently or busy with a claimed job (handlers block the beat)."""
+        if not self.is_alive():
+            return False
+        if self.current:
+            return True
+        beat = parse_iso(self.heartbeat)
+        return beat is not None and (datetime.now(timezone.utc) - beat).total_seconds() <= HEARTBEAT_STALE_SECONDS
 
     def run(self) -> None:
         last_tick = 0.0
@@ -120,7 +140,7 @@ class Worker(threading.Thread):
                     tick_schedules(self.db)
                     from .sync import enqueue_live_sync
                     enqueue_live_sync(self.db)
-                if not self.paused and run_one(self.db, self.handlers, self.kinds, self.exclude):
+                if not self.paused and run_one(self.db, self.handlers, self.kinds, self.exclude, self._on_claim):
                     continue
             except Exception:
                 pass
@@ -138,6 +158,7 @@ class WorkerPool:
 
     def __init__(self, db: Database, handlers: dict[str, Handler], size: int = 3) -> None:
         size = max(1, min(int(size), 8))
+        self.pause_info: dict | None = None
         self.workers = [Worker(db, handlers, "careeros-sync", kinds=self.SYNC_KINDS, scheduler=True)] + [
             Worker(db, handlers, f"careeros-worker-{i + 1}", exclude=self.SYNC_KINDS, scheduler=False) for i in range(size)]
 
@@ -150,7 +171,15 @@ class WorkerPool:
             w.stop()
 
     def is_alive(self) -> bool:
-        return all(w.is_alive() for w in self.workers)
+        return all(w.healthy() for w in self.workers)
+
+    def pause(self, reason: str = "user", by: str = "") -> None:
+        self.paused = True
+        self.pause_info = {"reason": reason, "by": by, "at": now_iso()}
+
+    def resume(self) -> None:
+        self.paused = False
+        self.pause_info = None
 
     @property
     def paused(self) -> bool:
@@ -167,5 +196,6 @@ class WorkerPool:
         return min(beats) if beats else None
 
     def status(self) -> list[dict]:
-        return [{"name": w.name, "alive": w.is_alive(), "paused": w.paused, "heartbeat": w.heartbeat,
+        return [{"name": w.name, "alive": w.healthy(), "thread_alive": w.is_alive(), "paused": w.paused,
+                 "heartbeat": w.heartbeat, "current": w.current, "current_since": w.current_since,
                  "role": "sync + scheduler" if w.scheduler else "general"} for w in self.workers]

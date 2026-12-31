@@ -12,7 +12,36 @@ PAGES.outreach = async () => {
   const body = h("div");
   const badge = h("span");
 
-  const noMail = () => ui.provider ? null : h("div", { class: "warnbox" }, "Connect a Gmail or Outlook mailbox with full access on the Email page to draft and send outreach.");
+  // Explain exactly why sending is unavailable and jump straight to the Email setup.
+  const noMail = () => {
+    if (ui.provider) return null;
+    const readOnly = mailStatus.filter((p) => p.connected && !p.can_write);
+    const why = readOnly.length
+      ? `${readOnly.map((p) => MAIL[p.provider] || p.provider).join(" and ")} is connected read-only (IMAP or a read scope), so CareerOS can read replies but cannot send. Reconnect with send access.`
+      : "No mailbox is connected. You can still build contacts and draft messages; sending needs Gmail or Outlook connected with send access.";
+    return h("div", { class: "callout warn", role: "status" }, icon("alert"),
+      h("div", { class: "callout-x" }, h("b", {}, readOnly.length ? "Mailbox can't send" : "Mailbox not connected"), h("span", { class: "mute" }, why)),
+      h("button", { class: "btn pri sm", type: "button", onclick: () => go("mail") }, "Set up email", icon("arrowR")));
+  };
+
+  // Preview exactly what will be sent; the user confirms the real recipient, subject and body.
+  const previewSend = (o, subject, text, s) => new Promise((resolve) => {
+    let close;
+    const done = (v) => { close(); resolve(v); };
+    const left = Math.max(0, s.daily_cap - s.sent_24h);
+    const box = h("div", { class: "modal wide", role: "dialog", "aria-modal": "true", "aria-label": "Preview email" },
+      h("h3", {}, "Preview before sending"),
+      h("dl", { class: "mail-preview" },
+        h("dt", {}, "To"), h("dd", {}, `${o.contact_name || ""} <${o.contact_email}>`),
+        h("dt", {}, "From"), h("dd", {}, MAIL[o.provider] || o.provider || "–"),
+        h("dt", {}, "Subject"), h("dd", {}, subject)),
+      h("pre", { class: "rt mail-preview-body" }, text),
+      h("p", { class: "mute small num" }, `Daily cap: ${s.sent_24h}/${s.daily_cap} sent in the last 24h · ${left} left. Opt-outs and suppressed domains are blocked automatically.`),
+      h("div", { class: "row", style: "justify-content:flex-end;margin-top:12px" },
+        h("button", { class: "btn", onclick: () => done(false) }, "Cancel"),
+        h("button", { class: "btn pri", disabled: left <= 0, onclick: () => done(true) }, icon("send"), "Send this email")));
+    close = overlay(box, "c");
+  });
 
   // ---------- Queue ----------
   async function queueTab() {
@@ -37,7 +66,8 @@ PAGES.outreach = async () => {
         if (!canWrite()) return;
         if (!(await save())) return;
         const pattern = o.email_status === "pattern";
-        if (!(await confirmBox(`Send step ${o.step_index + 1} to ${o.contact_name || o.contact_email} <${o.contact_email}> via ${MAIL[o.provider] || o.provider}? This sends a real email.`, "Send now"))) return;
+        if (s.sent_24h >= s.daily_cap) return toast(`Daily cap reached (${s.sent_24h}/${s.daily_cap}). Try again later or raise the cap.`, true);
+        if (!(await previewSend(o, subject.value, text.value, s))) return;
         let accept = false;
         if (pattern) { accept = await confirmBox("This address is only a guessed pattern and is unverified. Send anyway?", "Send to unverified address", true); if (!accept) return; }
         const out = await act(() => post(`/api/outreach/${o.id}/send`, { confirm: true, accept_unverified: accept }), "Email sent");
@@ -70,12 +100,15 @@ PAGES.outreach = async () => {
       h("div", { class: "grid g4", style: "margin-bottom:14px" },
         h("div", { class: "card" }, h("b", {}, s.awaiting_approval), h("div", { class: "mute" }, "awaiting approval")),
         h("div", { class: "card" }, h("b", {}, s.followups_due), h("div", { class: "mute" }, "follow-ups due")),
-        h("div", { class: "card" }, h("b", {}, `${s.sent_24h}/${s.daily_cap}`), h("div", { class: "mute" }, "sent in last 24h / cap")),
+        h("div", { class: "card" }, h("b", { class: "num" }, `${s.sent_24h}/${s.daily_cap}`), h("div", { class: "mute" }, "sent in last 24h / daily cap"),
+          h("div", { class: "meter " + (s.sent_24h >= s.daily_cap ? "bad" : s.sent_24h >= s.daily_cap * 0.8 ? "warn" : "good") }, h("i", { style: `width:${s.daily_cap ? Math.min(100, (s.sent_24h / s.daily_cap) * 100) : 100}%` }))),
         h("div", { class: "card" }, h("b", {}, `${s.replied} / ${s.bounced}`), h("div", { class: "mute" }, "replied / bounced"))),
       h("div", { class: "row sp", style: "margin-bottom:12px;flex-wrap:wrap" }, h("div", { class: "seg" }, filters),
         h("div", { class: "row" }, canWrite() ? [h("span", { class: "mute" }, "Daily cap"), capInput,
           h("button", { class: "btn sm", onclick: async () => { if (await act(() => put("/api/outreach/settings", { daily_cap: Number(capInput.value) }), "Cap saved")) draw(); } }, "Save"), check] : null)),
-      r.items.length ? r.items.map(card) : empty("Nothing here", "Start a sequence from the Contacts tab or run the AI SDR on a job."));
+      r.items.length ? r.items.map(card) : empty("Nothing here", "Start a sequence from the Contacts tab or run the AI SDR on a job.",
+        h("div", { class: "row" }, h("button", { class: "btn pri", onclick: () => { ui.tab = "contacts"; draw(); } }, "Open contacts"), h("button", { class: "btn", onclick: () => { ui.tab = "sdr"; draw(); } }, "Run AI SDR"))),
+      await suppressionCard(s));
     badge.replaceChildren(s.followups_due ? tag(`${s.followups_due} follow-up${s.followups_due > 1 ? "s" : ""} due`, "warn") : "");
     return box;
   }
@@ -205,6 +238,22 @@ PAGES.outreach = async () => {
       h("p", { class: "mute" }, "Finds your saved contacts at the job's company and drafts a personalised first message for each from your verified facts. Nothing is sent: you review, edit and confirm every email."),
       h("div", { class: "row", style: "flex-wrap:wrap" }, jobSel, jobId, seqSel, h("span", { class: "mute" }, "max contacts"), maxC), field("Research notes", research),
       h("div", { class: "row", style: "margin-top:10px" }, canWrite() ? h("button", { class: "btn pri", onclick: (e) => run(e.currentTarget) }, "Run agent") : null), out);
+  }
+
+  // ---------- Suppression list: emails or domains that must never be contacted ----------
+  async function suppressionCard(s) {
+    const cur = await api("/api/outreach/suppression").catch(() => ({ entries: [] }));
+    const entries = cur.entries || [];
+    const ta = h("textarea", { rows: 4, placeholder: "recruiter@agency.com\nspam-agency.com", disabled: !canWrite(), "aria-label": "Suppressed emails and domains" });
+    ta.value = entries.join("\n");
+    return h("details", { class: "card supp", open: false },
+      h("summary", {}, h("b", {}, "Suppression list"), " ", h("span", { class: "mute small num" }, `${entries.length} blocked · opt-outs are added automatically as do-not-contact`)),
+      h("p", { class: "mute small" }, "One email or domain per line. A domain also blocks its subdomains. Sending to any of these is refused by the server."),
+      ta,
+      canWrite() ? h("div", { class: "row", style: "margin-top:8px" }, h("button", { class: "btn sm", onclick: async () => {
+        const r = await act(() => put("/api/outreach/suppression", { entries: ta.value.split(/[\n,;]+/).map((x) => x.trim()).filter(Boolean) }), "Suppression list saved");
+        if (r) draw();
+      } }, "Save list")) : null);
   }
 
   // ---------- Enrich slot (filled by another page script) ----------

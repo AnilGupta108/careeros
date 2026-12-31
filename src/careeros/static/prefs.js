@@ -1,7 +1,8 @@
 "use strict";
-// Per-device appearance preferences. Loaded synchronously before core.js so the first paint already uses them.
-// Everything lives in ONE localStorage JSON ("careeros.prefs.v1"); the legacy "theme" key mirrors the resolved light/dark value.
-// Preferences never contain secrets and every value is validated against an allow-list or clamp on read, write and import.
+// Personal interface preferences. Loaded synchronously before core.js so the first paint already uses them.
+// Cached in ONE localStorage JSON ("careeros.prefs.v1"; the legacy "theme" key mirrors the resolved light/dark value) and, once
+// signed in, synced to the user's account (/api/me/ui-prefs) so they follow the user across devices.
+// Preferences never contain secrets and every value is validated against an allow-list or clamp on read, write, import and sync.
 const Prefs = (() => {
   const KEY = "careeros.prefs.v1", LEGACY_THEME = "theme";
   const PAGE_IDS = ["home", "hunt", "inbox", "jobs", "pipeline", "mail", "outreach", "copilot", "status", "github", "linkedin", "profile", "prefs", "resumes",
@@ -20,9 +21,34 @@ const Prefs = (() => {
     rose: { label: "Rose", light: "#be123c", dark: "#fb7185" },
     violet: { label: "Violet", light: "#6d28d9", dark: "#a78bfa" },
   };
+  // Pages that can never be hidden from the sidebar, so settings stay reachable.
+  const NAV_LOCKED = ["home", "mysettings"];
+  const HOME_SECTIONS = ["spotlight", "checklist", "kpis", "funnel", "workbench"];
+  const HOME_CARDS = ["spotlight", "checklist", "kpis", "funnel", "matches", "skills", "sync", "autopilot"];
+  const JOB_CHIPS = ["strong", "remote", "new", "hide"];
+  const JOB_VIEW_IDS = ["best", "new", "remote", "ready", "all"];
   const oneOf = (list) => (v) => (list.includes(v) ? v : undefined);
   const bool = (v) => (typeof v === "boolean" ? v : undefined);
   const num = (list) => (v) => { const n = Number(v); return list.includes(n) ? n : undefined; };
+  const str = (max) => (v) => (typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, max) : undefined);
+  const list = (allowed, max = allowed.length) => (v) => (Array.isArray(v) ? [...new Set(v.filter((x) => allowed.includes(x)))].slice(0, max) : undefined);
+  const VIEW_FILTER = {
+    q: str(200), verdict: oneOf(["", "strong", "possible", "weak", "review", "excluded"]), provider: str(40), since: num([0, 24, 72, 168]),
+    remote: bool, hide: bool, status: oneOf(["", "open", "stale", "closed"]), sort: oneOf(["score", "newest", "company"]), ready: bool,
+  };
+  // Saved job views: at most 12, each a name plus an allow-listed filter.
+  function jobViews(v) {
+    if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
+    const out = {};
+    for (const [id, view] of Object.entries(v).slice(0, 12)) {
+      if (!/^v[a-z0-9]{1,20}$/.test(id) || !view || typeof view !== "object") continue;
+      const name = str(40)(view.name); if (!name) continue;
+      const f = {};
+      for (const [k, check] of Object.entries(VIEW_FILTER)) { if (view.f && Object.prototype.hasOwnProperty.call(view.f, k)) { const c = check(view.f[k]); if (c !== undefined) f[k] = c; } }
+      out[id] = { name, f };
+    }
+    return out;
+  }
   const SCHEMA = {
     theme: oneOf(["light", "dark", "system"]),
     mode: oneOf(["simple", "advanced"]),
@@ -39,16 +65,33 @@ const Prefs = (() => {
     currency: oneOf(CURRENCIES),
     toast: num([3, 5, 8, 0]),
     shortcuts: bool,
+    displayName: str(40),
+    workspaceName: str(40),
+    maskIdentity: bool,
+    navHidden: (v) => { const l = list(PAGE_IDS)(v); return l && l.filter((x) => !NAV_LOCKED.includes(x)); },
+    navOrder: list(PAGE_IDS),
+    navPinned: list(PAGE_IDS, 8),
+    homeOrder: list(HOME_SECTIONS),
+    homeHidden: list(HOME_CARDS),
+    jobsPageSize: num([10, 25, 50, 100]),
+    jobsView: oneOf(JOB_VIEW_IDS),
+    jobsSort: oneOf(["", "score", "newest", "company"]),
+    jobsChips: list(JOB_CHIPS),
+    jobViews,
   };
   const DEFAULTS = Object.freeze({
     theme: "system", mode: "advanced", density: "comfortable", fontScale: 100, motion: "auto", contrast: "normal", accent: "default", sidebar: "expanded",
     landing: "", blur: false, locale: "auto", dateFmt: "auto", currency: "USD", toast: 3, shortcuts: true,
+    displayName: "", workspaceName: "", maskIdentity: true, navHidden: [], navOrder: [], navPinned: [],
+    homeOrder: [...HOME_SECTIONS], homeHidden: [], jobsPageSize: 25, jobsView: "best", jobsSort: "", jobsChips: [...JOB_CHIPS], jobViews: {},
   });
   const KEYS = Object.keys(DEFAULTS);
   // Setting groups (used by "Reset section") and one-click bundles (applied as a plain patch, so they are validated like any other write).
   const GROUPS = {
     look: ["theme", "accent", "density", "fontScale"], work: ["mode", "sidebar", "landing", "toast", "shortcuts"],
     a11y: ["motion", "contrast"], region: ["locale", "dateFmt", "currency"], privacy: ["blur"],
+    identity: ["displayName", "workspaceName", "maskIdentity"], nav: ["navHidden", "navOrder", "navPinned"], home: ["homeOrder", "homeHidden"],
+    jobs: ["jobsPageSize", "jobsView", "jobsSort", "jobsChips"],
   };
   const PRESETS = [
     { id: "focus", label: "Focus", icon: "target", desc: "Simple mode, compact density, reduced motion.", patch: { mode: "simple", density: "compact", motion: "reduce" } },
@@ -120,19 +163,47 @@ const Prefs = (() => {
       s.setProperty("--brand-ink", `color-mix(in srgb, ${acc.hex} ${dark ? 55 : 78}%, ${dark ? "#fff" : "#000"})`);
     } else ACCENT_VARS.forEach((p) => root.style.removeProperty(p));
   }
+  // Account sync. remote = { load(): Promise<{prefs}>, save(prefs): Promise } while signed in; null otherwise (and while viewing as someone).
+  let remote = null, pushT = null, lastSynced = "", syncState = "off";
+  function schedulePush(ms = 700) {
+    if (!remote) return;
+    syncState = "pending"; clearTimeout(pushT);
+    pushT = setTimeout(() => {
+      const body = JSON.stringify(prefs), r = remote;
+      if (!r) return;
+      if (body === lastSynced) { syncState = "ok"; notify(); return; }
+      r.save({ ...prefs }).then(() => { lastSynced = body; syncState = "ok"; notify(); }).catch(() => { syncState = "fail"; notify(); });
+    }, ms);
+  }
+  function attachRemote(r) { remote = r || null; clearTimeout(pushT); lastSynced = ""; syncState = remote ? "pending" : "off"; }
+  // Server copy wins (it follows the user across devices); with no server copy yet, this browser's preferences are uploaded.
+  async function pull() {
+    if (!remote) return "off";
+    try {
+      const r = await remote.load();
+      if (r && r.prefs && typeof r.prefs === "object") {
+        const clean = sanitize(r.prefs); if (clean.accent && !accentOk(clean.accent)) delete clean.accent;
+        prefs = { ...DEFAULTS, ...clean }; lastSynced = JSON.stringify(prefs); syncState = "ok";
+        persist(); applyPrefs(); notify(); return "server";
+      }
+      schedulePush(0); return "uploaded";
+    } catch { syncState = "fail"; notify(); return "fail"; }
+  }
   const notify = () => listeners.forEach((fn) => { try { fn(prefs); } catch { /* a bad listener must not break the others */ } });
   function persist() { return store.set(KEY, JSON.stringify(prefs)); }
   function set(patch) {
     const clean = sanitize(patch);
     if (clean.accent && !accentOk(clean.accent)) delete clean.accent;
     prefs = { ...prefs, ...clean };
-    const ok = persist(); applyPrefs(); notify();
+    const ok = persist(); applyPrefs(); schedulePush(); notify();
     return ok;
   }
-  function reset() { prefs = { ...DEFAULTS }; store.del(KEY); applyPrefs(); notify(); }
+  // Saved job views are user content, not a setting: "reset everything" keeps them.
+  function reset() { prefs = { ...DEFAULTS, jobViews: prefs.jobViews }; store.del(KEY); persist(); applyPrefs(); schedulePush(); notify(); }
   function resetKeys(keys) { const patch = {}; keys.forEach((k) => { if (k in DEFAULTS) patch[k] = DEFAULTS[k]; }); return set(patch); }
-  const atDefaults = (keys) => keys.every((k) => prefs[k] === DEFAULTS[k]);
-  const matches = (patch) => Object.keys(patch).every((k) => prefs[k] === patch[k]);
+  const same = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b);
+  const atDefaults = (keys) => keys.every((k) => same(prefs[k], DEFAULTS[k]));
+  const matches = (patch) => Object.keys(patch).every((k) => same(prefs[k], patch[k]));
   // Bytes this origin keeps in localStorage (UTF-16 keys and values), and how much of that is these preferences.
   function usage() {
     let total = 0, mine = 0;
@@ -142,13 +213,17 @@ const Prefs = (() => {
   // Settings travel as plain JSON containing only the allow-listed keys above (no tokens, cookies, or account data).
   function exportJson() { return JSON.stringify({ app: "careeros.prefs", version: 1, prefs: { ...prefs } }, null, 2); }
   function importJson(text) {
-    if (typeof text !== "string" || text.length > 8192) throw new Error("That file is too large to be a CareerOS settings export.");
+    if (typeof text !== "string" || text.length > 16384) throw new Error("That file is too large to be a CareerOS settings export.");
     let data; try { data = JSON.parse(text); } catch { throw new Error("That file is not valid JSON."); }
     if (!data || data.app !== "careeros.prefs" || data.version !== 1) throw new Error("That file is not a CareerOS settings export.");
     const clean = sanitize(data.prefs); if (clean.accent && !accentOk(clean.accent)) delete clean.accent;
     const n = Object.keys(clean).length; if (!n) throw new Error("No valid settings were found in that file.");
     set(clean); return n;
   }
+  // Home layout: sections in the saved order, then any section added in a later version.
+  const homeOrder = () => [...prefs.homeOrder.filter((x) => HOME_SECTIONS.includes(x)), ...HOME_SECTIONS.filter((x) => !prefs.homeOrder.includes(x))];
+  const homeShown = (id) => !prefs.homeHidden.includes(id);
+  const navRank = (id) => { const i = prefs.navOrder.indexOf(id); return i < 0 ? 1e3 : i; };
   const canSee = (id, role) => PAGE_IDS.includes(id) && (role === "admin" || !ADMIN_PAGES.includes(id));
   const landingFor = (role) => (prefs.landing && canSee(prefs.landing, role) && !(prefs.mode === "simple" && ADVANCED_PAGES.includes(prefs.landing)) ? prefs.landing : "home");
 
@@ -187,6 +262,8 @@ const Prefs = (() => {
     GROUPS, PRESETS, resetKeys, atDefaults, matches, usage,
     get: (k) => prefs[k], all: () => ({ ...prefs }), set, reset, apply: applyPrefs, on: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
     resolvedTheme, accentOk, accentFor, contrast, exportJson, importJson, canSee, landingFor, fmt,
+    NAV_LOCKED, HOME_SECTIONS, HOME_CARDS, JOB_CHIPS, JOB_VIEW_IDS, homeOrder, homeShown, navRank, sanitizeViews: (v) => jobViews(v) || {},
+    attachRemote, pull, syncState: () => syncState,
     isAdvancedPage: (id) => ADVANCED_PAGES.includes(id),
   };
 })();

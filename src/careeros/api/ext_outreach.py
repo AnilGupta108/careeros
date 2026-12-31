@@ -121,6 +121,16 @@ def register(app: FastAPI, ctx: dict) -> None:
         guard(outreach.set_daily_cap, db, cap, s["username"])
         return outreach.stats(db)
 
+    @app.get("/api/outreach/suppression")
+    def outreach_suppression(s: dict = Depends(viewer)) -> dict:
+        return {"entries": outreach.get_suppression(db)}
+
+    @app.put("/api/outreach/suppression")
+    def outreach_suppression_put(body: dict, s: dict = Depends(operator)) -> dict:
+        entries = guard(outreach.set_suppression, db, body.get("entries", []), s["username"])
+        db.audit(s["username"], "outreach.suppression", "settings", "", json.dumps({"count": len(entries)}))
+        return {"entries": entries}
+
     @app.post("/api/outreach/start")
     def outreach_start(body: dict, s: dict = Depends(operator)) -> dict:
         try:

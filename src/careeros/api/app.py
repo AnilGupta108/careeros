@@ -29,12 +29,13 @@ from ..db import Database, connect
 from ..discovery.adapters import URLS, detect_provider
 from ..discovery.careers import CareerPageError, find_ats_sources
 from ..discovery.ingest import run_source
-from ..matching import DEFAULT_PREFS, get_prefs, rescore_all
+from ..matching import DEFAULT_PREFS, clean_weights, get_prefs, rescore_all
 from ..mail import MailError, MailService
 from ..resume import render_text, save_resume, validate_resume
+from ..runtime import detect, secure_cookies, worker_count
 from ..security import CHALLENGE_MINUTES, Auth, Vault, role_allows
 from ..util import now_iso
-from .. import tenancy
+from .. import tenancy, ui_prefs
 from starlette.concurrency import run_in_threadpool
 from ..worker import WorkerPool, enqueue
 
@@ -138,7 +139,7 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
     from .. import ai as ai_module
     ai_module.set_vault(vault)
     handlers = make_handlers()
-    worker = WorkerPool(db, handlers, size=int(os.environ.get("CAREEROS_WORKERS", "3") or 3))
+    worker = WorkerPool(db, handlers, size=worker_count())
     app = FastAPI(title="CareerOS", version=__version__, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.db, app.state.worker, app.state.auth, app.state.mail = db, worker, auth, mail
 
@@ -146,9 +147,12 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
     def _start() -> None:
         app.state.started_at = datetime.now(timezone.utc)
         if start_worker:
-            # Scores are dropped by the isolation migration; rebuild them per user in the background.
+            # Scores are dropped by the isolation migration, and go stale when the scoring formula changes;
+            # rebuild them per user in the background.
+            from ..matching import FORMULA_VERSION
             if (db.one("SELECT 1 x FROM candidate_facts WHERE kind='skill' AND status='verified' LIMIT 1")
-                    and not db.one("SELECT 1 x FROM job_scores LIMIT 1")
+                    and (not db.one("SELECT 1 x FROM job_scores LIMIT 1")
+                         or db.one("SELECT 1 x FROM job_scores WHERE formula_version<>? LIMIT 1", (FORMULA_VERSION,)))
                     and not db.one("SELECT 1 x FROM worker_jobs WHERE kind='rescore' AND status IN ('queued','running')")):
                 with tenancy.as_owner(None):
                     enqueue(db, "rescore", {}, max_attempts=1)
@@ -211,13 +215,15 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
     def mfa_challenge_response(response: Response, token: str) -> dict:
         """Password (or Supabase) step passed for a 2FA account: hand out only the pending-challenge cookie, never a session."""
         response.set_cookie(MFA_COOKIE, token, httponly=True, samesite="strict", max_age=CHALLENGE_MINUTES * 60,
-                            path="/api/login/totp", secure=os.environ.get("CAREEROS_SECURE_COOKIES") == "1")
+                            path="/api/login/totp", secure=secure_cookies())
         return {"mfa_required": True}
 
     @app.get("/api/health")
+    @app.get("/health")
     def health() -> dict:
         return {"ok": True, "version": __version__, "needs_setup": auth.needs_setup(),
-                "worker_alive": worker.is_alive(), "worker_heartbeat": worker.heartbeat}
+                "worker_alive": worker.is_alive(), "worker_heartbeat": worker.heartbeat,
+                "deployment": detect().public()}
 
     @app.post("/api/setup")
     def setup(body: Creds) -> dict:
@@ -237,7 +243,7 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
         if "mfa_token" in result:
             return mfa_challenge_response(response, result["mfa_token"])
         response.set_cookie(COOKIE, result["token"], httponly=True,         samesite="strict", max_age=12 * 3600, path="/",
-                                    secure=os.environ.get("CAREEROS_SECURE_COOKIES") == "1")
+                                    secure=secure_cookies())
         return {"user": result["user"], "csrf": result["csrf"]}
 
     @app.post("/api/logout")
@@ -249,6 +255,26 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
     @app.get("/api/me")
     def me(s: dict = Depends(viewer)) -> dict:
         return {"user": {"id": s["id"], "username": s["username"], "role": s["role"]}, "csrf": s["csrf"], "view_as": s["view_as"]}
+
+    @app.get("/api/me/ui-prefs")
+    def get_ui_prefs(s: dict = Depends(viewer)) -> dict:
+        row = tenancy.get_setting_row(db, ui_prefs.KEY)
+        if not row:
+            return {"prefs": None, "updated_at": None}
+        try:
+            return {"prefs": json.loads(row["value"]), "updated_at": row["updated_at"]}
+        except ValueError:
+            return {"prefs": None, "updated_at": None}
+
+    @app.put("/api/me/ui-prefs")
+    def put_ui_prefs(body: dict, s: dict = Depends(viewer)) -> dict:
+        """Personal interface preferences; any signed-in role may save its own (they change nothing but presentation)."""
+        try:
+            clean = ui_prefs.clean(body)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        tenancy.put_setting(db, ui_prefs.KEY, clean, s["username"])
+        return {"ok": True}
 
     @app.post("/api/view-as")
     def view_as(body: dict, request: Request, s: dict = Depends(admin)) -> dict:
@@ -282,6 +308,16 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
                       "proposed": count("SELECT COUNT(*) n FROM candidate_facts WHERE owner_id=current_owner() AND status='proposed'")},
             "applications": db.query("SELECT state, COUNT(*) n FROM applications WHERE owner_id=current_owner() GROUP BY state"),
             "awaiting_approval": count("SELECT COUNT(*) n FROM applications WHERE owner_id=current_owner() AND state='AWAITING_APPROVAL'"),
+            "funnel": {
+                "discovered": count("SELECT COUNT(*) n FROM jobs WHERE status='open'"),
+                "matched": count("SELECT COUNT(*) n FROM job_scores sc JOIN jobs j ON j.id=sc.job_id WHERE sc.owner_id=current_owner() "
+                                 "AND j.status='open' AND sc.verdict IN ('strong','possible')"),
+                "ready": count("SELECT COUNT(*) n FROM applications WHERE owner_id=current_owner() AND state='AWAITING_APPROVAL'"),
+                "approved": count("SELECT COUNT(*) n FROM applications WHERE owner_id=current_owner() AND state IN "
+                                  "('APPROVED','SUBMITTING','SUBMITTED_UNVERIFIED','SUBMITTED_VERIFIED')"),
+                "submitted": count("SELECT COUNT(*) n FROM applications WHERE owner_id=current_owner() AND state IN ('SUBMITTED_UNVERIFIED','SUBMITTED_VERIFIED')"),
+                "interview": count("SELECT COUNT(*) n FROM applications WHERE owner_id=current_owner() AND UPPER(state) LIKE '%INTERVIEW%'"),
+            },
             "queue": db.query("SELECT status, COUNT(*) n FROM worker_jobs GROUP BY status"),
             "worker": {"alive": worker.is_alive(), "paused": worker.paused, "heartbeat": worker.heartbeat,
                        "workers": worker.status()},
@@ -292,11 +328,19 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
     # ---------- jobs ----------
     @app.get("/api/jobs")
     def jobs(q: str = "", status: str = "", verdict: str = "", provider: str = "", limit: int = 50, offset: int = 0,
-             since_hours: int = 0, sort: str = "score", s: dict = Depends(viewer)) -> dict:
+             since_hours: int = 0, sort: str = "score", remote: str = "", location: str = "", min_score: float = 0,
+             hide_excluded: bool = False, s: dict = Depends(viewer)) -> dict:
+        from .. import jobsearch
         where, args = ["1=1"], []
-        if q:
-            where.append("(j.title LIKE ? OR j.company LIKE ? OR j.location LIKE ?)")
-            args += [f"%{q}%"] * 3
+        text_where, text_args = jobsearch.filters(q[:200], location=location[:100],
+                                                  remote={"1": True, "true": True, "0": False, "false": False}.get(remote.lower()))
+        where += text_where
+        args += text_args
+        if min_score > 0:
+            where.append("sc.score>=?")
+            args.append(min(float(min_score), 100.0))
+        if hide_excluded:
+            where.append("COALESCE(sc.verdict,'')<>'excluded'")
         for col, val in (("j.status", status), ("sc.verdict", verdict), ("j.provider", provider)):
             if val:
                 where.append(f"{col}=?")
@@ -309,9 +353,16 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
         base = f"FROM jobs j LEFT JOIN job_scores sc ON sc.job_id=j.id AND sc.owner_id=current_owner() LEFT JOIN applications a ON a.job_id=j.id AND a.owner_id=current_owner() WHERE {' AND '.join(where)}"
         rows = db.query(
             "SELECT j.id, j.title, j.company, j.location, j.remote, j.provider, j.status, j.url, j.posted_at, j.injection_flags,"
-            f" j.first_seen_at, sc.score, sc.verdict, a.state AS app_state {base} ORDER BY {order} LIMIT ? OFFSET ?",
-            (*args, min(limit, 200), max(offset, 0)))
-        return {"total": db.one(f"SELECT COUNT(*) n {base}", tuple(args))["n"], "rows": rows}
+            f" j.first_seen_at, j.salary_min, j.salary_max, j.salary_currency, sc.score, sc.verdict,"
+            f" json_extract(sc.breakdown, '$.summary') AS match_summary, a.state AS app_state, a.id AS app_id {base} ORDER BY {order} LIMIT ? OFFSET ?",
+            (*args, max(1, min(limit, 200)), max(offset, 0)))
+        for row in rows:
+            try:
+                row["match_summary"] = json.loads(row["match_summary"]) if row.get("match_summary") else None
+            except (TypeError, ValueError):
+                row["match_summary"] = None
+        return {"total": db.one(f"SELECT COUNT(*) n {base}", tuple(args))["n"], "rows": rows,
+                "limit": max(1, min(limit, 200)), "offset": max(offset, 0)}
 
     @app.get("/api/jobs/providers")
     def job_providers(s: dict = Depends(viewer)) -> list:
@@ -518,6 +569,7 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
 
     @app.post("/api/sources/{sid}/run")
     def run_source_now(sid: int, s: dict = Depends(operator)) -> dict:
+        db.execute("UPDATE job_sources SET next_run_at=NULL WHERE id=?", (sid,))
         job_id = enqueue(db, "discover", {"source_id": sid})
         db.audit(s["username"], "source.run", "source", sid)
         return {"queued": job_id}
@@ -596,6 +648,11 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
         unknown = set(body) - set(DEFAULT_PREFS)
         if unknown:
             raise HTTPException(400, f"unknown keys: {sorted(unknown)}")
+        if "weights" in body:
+            try:
+                body = {**body, "weights": clean_weights(body["weights"])}
+            except ValueError as e:
+                raise HTTPException(400, str(e)) from None
         merged = {**DEFAULT_PREFS, **body}
         tenancy.put_setting(db, "matching.prefs", merged, s["username"])
         db.audit(s["username"], "prefs.update", "settings", "matching.prefs")
@@ -672,12 +729,15 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
         return {"ok": True}
 
     @app.post("/api/worker/{action}")
-    def worker_action(action: str, s: dict = Depends(operator)) -> dict:
+    def worker_action(action: str, body: dict | None = None, s: dict = Depends(operator)) -> dict:
         if action not in ("pause", "resume"):
             raise HTTPException(400, "unknown action")
-        worker.paused = action == "pause"
+        if action == "pause":
+            worker.pause(str((body or {}).get("reason") or "user")[:40], s["username"])
+        else:
+            worker.resume()
         db.audit(s["username"], f"worker.{action}")
-        return {"paused": worker.paused}
+        return {"paused": worker.paused, "pause": worker.pause_info}
 
     @app.get("/api/sync")
     def sync_state(s: dict = Depends(viewer)) -> dict:
@@ -686,7 +746,7 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
         running = db.one("SELECT 1 FROM worker_jobs WHERE kind='live_sync' AND status='running'") is not None
         return {**sync.get_config(db), "last": json.loads(row["value"]) if row else None,
                 "updated_at": row["updated_at"] if row else None, "running": running,
-                "worker": {"alive": worker.is_alive(), "paused": worker.paused},
+                "worker": {"alive": worker.is_alive(), "paused": worker.paused, "pause": worker.pause_info},
                 "sources": db.one("SELECT COUNT(*) total, COALESCE(SUM(enabled),0) enabled, "
                                   "COALESCE(SUM(last_status='error'),0) failing FROM job_sources"),
                 "min_interval": sync.MIN_INTERVAL, "server_time": now_iso()}
@@ -768,9 +828,12 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
 
     @app.get("/api/mail/setup-info")
     def mail_setup_info(request: Request, s: dict = Depends(viewer)) -> dict:
+        from ..runtime import redirect_diagnostics
+        host = request.headers.get("x-forwarded-host") or request.headers.get("host", "")
         return {"redirect": {p: f"{mail.redirect_base}/api/mail/oauth/{p}/callback" for p in ("gmail", "microsoft")},
                 "has_secret": {p: vault.get(f"mail:client_secret:{p}") is not None for p in ("gmail", "microsoft")},
-                "current_host": request.headers.get("host", "")}
+                "current_host": request.headers.get("host", ""),
+                "diagnostics": redirect_diagnostics(mail.redirect_base, config.port, host)}
 
     @app.post("/api/mail/{provider}/imap/connect")
     def mail_imap_connect(provider: str, body: dict, s: dict = Depends(operator)) -> dict:

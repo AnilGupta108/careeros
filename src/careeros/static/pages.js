@@ -22,9 +22,13 @@ async function boot() {
   const app = $("#app"); app.replaceChildren();
   const health = await fetch("/api/health").then((r) => r.json()).catch(() => ({}));
   state.version = typeof health.version === "string" ? health.version : "";
+  state.deployment = health.deployment && typeof health.deployment === "object" ? health.deployment : { mode: "local", label: "Local" };
   if (!state.user) {
     try { const me = await api("/api/me"); state.user = me.user; state.csrf = me.csrf; state.viewAs = me.view_as || null; } catch { return loginView(health.needs_setup); }
   }
+  // Personal preferences follow the account; never sync while viewing someone else's workspace (that view is read-only).
+  if (state.viewAs) Prefs.attachRemote(null);
+  else { Prefs.attachRemote({ load: () => api("/api/me/ui-prefs"), save: (p) => put("/api/me/ui-prefs", p) }); await Prefs.pull(); }
   const [callbackPage, callbackQuery = ""] = location.hash.slice(1).split("?", 2);
   const callbackError = new URLSearchParams(callbackQuery).get("error");
   if (callbackError) {
@@ -150,28 +154,80 @@ function totpLoginView(back) {
 }
 
 const closeMenu = () => document.body.classList.remove("menu-open");
-const signOut = async () => { await act(() => post("/api/logout")); state.user = null; state.viewAs = null; boot(); };
+const fmtDur = (sec) => !sec ? "–" : sec % 86400 === 0 ? `${sec / 86400}d` : sec >= 3600 ? `${+(sec / 3600).toFixed(1)}h` : sec >= 60 ? `${Math.round(sec / 60)}m` : `${sec}s`;
+const signOut = async () => { await act(() => post("/api/logout")); Prefs.attachRemote(null); state.user = null; state.viewAs = null; boot(); };
 const themeBtn = (cls = "btn icon-btn") => h("button", { class: cls, type: "button", "data-theme-toggle": "", "aria-pressed": String(state.theme === "dark"),
   "aria-label": "Toggle dark mode", title: "Toggle dark mode", onclick: toggleTheme }, icon(state.theme === "dark" ? "sun" : "moon"));
+
+// Deployment mode comes from the server (/api/health -> deployment), never from a hardcoded string.
+const isCloud = () => (state.deployment || {}).mode === "cloud";
+const workspaceLabel = () => isCloud() ? "cloud workspace" : "local workspace";
+function envBadge() {
+  const d = state.deployment || { label: "Local" }, v = state.version ? ` · version ${state.version}` : "";
+  const host = d.platform && d.platform !== "local" ? " on " + d.platform[0].toUpperCase() + d.platform.slice(1) : "";
+  const where = isCloud() ? `Hosted${host}${d.low_resource ? " · low-resource profile" : ""}` : "Running locally on this machine";
+  return h("span", { class: "env" + (isCloud() ? " cloud" : ""), title: where + v }, h("i", { class: "env-dot" }), d.label || "Local",
+    state.version ? h("span", { class: "env-v" }, "v" + state.version) : null);
+}
+// Shell chrome never shows a full email address, so screenshots of the app don't leak it.
+function maskIdentity(name) {
+  const s = String(name || ""), at = s.indexOf("@");
+  if (at < 1) return s;
+  const local = s.slice(0, at), domain = s.slice(at + 1), dot = domain.lastIndexOf(".");
+  return `${local.slice(0, Math.min(2, local.length))}•••@${domain.slice(0, 1)}•••${dot > 0 ? domain.slice(dot) : ""}`;
+}
+
+// Name and workspace label shown in the chrome: the user's chosen display name, else the (masked) sign-in name.
+const whoName = () => Prefs.get("displayName") || (Prefs.get("maskIdentity") ? maskIdentity(state.user.username) : state.user.username);
+const wsLabel = () => Prefs.get("workspaceName") || workspaceLabel();
+const userMono = (size) => { const m = monogram(Prefs.get("displayName") || state.user.username, size); m.dataset.mono = size; return m; };
+
+// Sidebar: user-pinned pages first, then each group in the user's order, minus hidden pages.
+function navEntries() {
+  const hidden = new Set(Prefs.get("navHidden")), pinned = Prefs.get("navPinned").filter((id) => id in TITLES && !hidden.has(id));
+  const groups = NAV.map(([g, items]) => [g, items.filter(([id]) => !hidden.has(id) && !pinned.includes(id)).sort((a, b) => Prefs.navRank(a[0]) - Prefs.navRank(b[0]))]);
+  if (pinned.length) groups.unshift(["Pinned", pinned.map((id) => [id, TITLES[id]])]);
+  return groups.filter(([, items]) => items.length);
+}
+function buildNav() {
+  return h("nav", { class: "nav", "aria-label": "Main" }, navEntries().map(([group, items]) => h("div", { class: "nav-g" + (group === "Pinned" ? " pinned" : "") }, h("div", { class: "nav-h" }, group),
+    items.map(([id, label]) => h("a", { "data-p": id, class: Prefs.isAdvancedPage(id) ? "adv" : null, href: "#" + id, role: "link", tabindex: "0", title: label, onclick: (e) => { e.preventDefault(); closeMenu(); go(id); },
+      onkeydown: (e) => { if (e.key === " ") { e.preventDefault(); closeMenu(); go(id); } } },
+      icon(id), h("span", { class: "nav-l" }, label), id === "inbox" ? h("span", { class: "badge", id: "inbox-badge", hidden: !state.inboxN, "aria-label": "awaiting approval" }, state.inboxN || "") : null)))));
+}
+function markNav(id) {
+  document.querySelectorAll(".nav a").forEach((a) => { const on = a.dataset.p === id; a.classList.toggle("on", on); if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); });
+}
+function setInboxBadge(n) { state.inboxN = n; const b = $("#inbox-badge"); if (b) { b.textContent = n; b.hidden = !n; } }
+// Re-draw only the chrome that depends on personalisation when those preferences change (from settings, another tab or another device).
+let chromeSig = "";
+Prefs.on(() => {
+  const sig = JSON.stringify(["navHidden", "navOrder", "navPinned", "displayName", "workspaceName", "maskIdentity"].map((k) => Prefs.get(k)));
+  if (sig === chromeSig) return;
+  chromeSig = sig;
+  const nav = $("#side .nav");
+  if (!nav || !state.user) return;
+  nav.replaceWith(buildNav()); markNav(state.page);
+  document.querySelectorAll("[data-who]").forEach((el) => { el.textContent = whoName(); });
+  document.querySelectorAll("[data-mono]").forEach((el) => el.replaceWith(userMono(+el.dataset.mono)));
+  document.querySelectorAll("[data-ws]").forEach((el) => { el.textContent = `${state.user.role} · ${wsLabel()}`; });
+});
 
 function shell() {
   const u = state.user, isAdmin = u.role === "admin", acct = isAdmin ? ["settings", "Settings"] : ["profile", "Profile"];
   const side = h("aside", { class: "side", id: "side", "aria-label": "Primary" },
     h("div", { class: "brand" }, h("div", { class: "logo" }, icon("bolt")), h("div", { class: "brand-x" }, h("span", { class: "brand-n" }, "CareerOS"),
-      h("span", { class: "env", title: state.version ? `Running locally · version ${state.version}` : "Running locally on this machine" }, h("i", { class: "env-dot" }), "Local", state.version ? h("span", { class: "env-v" }, "v" + state.version) : null))),
-    h("nav", { class: "nav", "aria-label": "Main" }, NAV.map(([group, items]) => h("div", { class: "nav-g" }, h("div", { class: "nav-h" }, group),
-      items.map(([id, label]) => h("a", { "data-p": id, class: Prefs.isAdvancedPage(id) ? "adv" : null, href: "#" + id, role: "link", tabindex: "0", title: label, onclick: (e) => { e.preventDefault(); closeMenu(); go(id); },
-        onkeydown: (e) => { if (e.key === " ") { e.preventDefault(); closeMenu(); go(id); } } },
-        icon(id), h("span", { class: "nav-l" }, label), id === "inbox" ? h("span", { class: "badge", id: "inbox-badge", hidden: true, "aria-label": "awaiting approval" }) : null))))),
+      envBadge())),
+    buildNav(),
     h("div", { class: "side-foot" },
-      h("div", { class: "ucard" }, monogram(u.username, 30), h("div", { class: "ucard-x" }, h("b", {}, u.username), h("span", {}, `${u.role} · local workspace`)), themeBtn("btn ghost icon-btn")),
+      h("div", { class: "ucard" }, userMono(30), h("div", { class: "ucard-x" }, h("b", { "data-who": "" }, whoName()), h("span", { "data-ws": "" }, `${u.role} · ${wsLabel()}`)), themeBtn("btn ghost icon-btn")),
       h("div", { class: "ucard-acts" },
         h("button", { class: "btn ghost sm", type: "button", onclick: () => { closeMenu(); go(acct[0]); } }, icon(acct[0]), acct[1]),
         h("button", { class: "btn ghost sm", type: "button", onclick: signOut }, icon("logout"), "Sign out"))));
   const searchBtn = h("button", { class: "search", type: "button", "aria-haspopup": "dialog", "aria-label": `Search or jump to (${MOD_KEY})`, onclick: palette },
     icon("search"), h("span", { class: "search-l" }, "Search or jump to…"), h("span", { class: "kbd" }, MOD_KEY));
-  const chip = h("button", { class: "uchip", type: "button", "aria-haspopup": "menu", "aria-expanded": "false", title: `Signed in as ${u.username}`,
-    onclick: (e) => { e.stopPropagation(); userMenu(chip, acct); } }, monogram(u.username, 22), h("span", { class: "uchip-n" }, u.username), icon("chevD"));
+  const chip = h("button", { class: "uchip", type: "button", "aria-haspopup": "menu", "aria-expanded": "false", title: `Signed in as ${maskIdentity(u.username)}`,
+    onclick: (e) => { e.stopPropagation(); userMenu(chip, acct); } }, userMono(22), h("span", { class: "uchip-n", "data-who": "" }, whoName()), icon("chevD"));
   const top = h("header", { class: "top" },
     h("button", { class: "btn icon-btn menu-btn", type: "button", "aria-label": "Open navigation menu", "aria-controls": "side", title: "Menu",
       onclick: () => document.body.classList.toggle("menu-open") }, icon("menu")),
@@ -213,7 +269,7 @@ function renderLivePill() {
   pill.className = "live" + (off ? " off" : d.running ? " busy" : "") + (live.ai && live.ai.enabled && !live.ai.ready ? " aiwarn" : "");
   const when = d.last ? ago(d.last.finished_at) : "never";
   text.textContent = off ? (d.worker.paused ? "Sync paused (worker)" : "Sync off") : d.running ? "Syncing…" : `Live · ${when}`;
-  pill.title = `Auto-sync every ${d.interval_seconds}s · ${d.sources.enabled} sources on` + (d.last ? ` · ${d.last.new_today || 0} new today` : "")
+  pill.title = `Auto-sync every ${fmtDur(d.interval_seconds)} · ${d.sources.enabled} sources on` + (d.last ? ` · ${d.last.new_today || 0} new today` : "")
     + (live.ai && live.ai.enabled ? ` · AI ${live.ai.ready ? "ready" : "paused"}` : "");
 }
 async function pollLive() {
@@ -221,7 +277,7 @@ async function pollLive() {
   try {
     const [d, ai, o] = await Promise.all([api("/api/sync"), api("/api/ai/status"), api("/api/overview")]);
     live.data = d; live.ai = ai; renderLivePill();
-    const b = $("#inbox-badge"); if (b) { b.textContent = o.awaiting_approval; b.hidden = !o.awaiting_approval; }
+    setInboxBadge(o.awaiting_approval);
     const sweep = d.last && d.last.finished_at;
     if (live.last && sweep && sweep !== live.last) {
       const n = d.last, changed = n.new + n.updated + n.closed;
@@ -252,14 +308,16 @@ function liveDrawer() {
   drawer((box, close) => {
     const isAdmin = state.user.role === "admin";
     let enabled = d.enabled;
-    const every = h("select", {}, [[30, "Every 30 seconds"], [60, "Every minute"], [120, "Every 2 minutes"], [300, "Every 5 minutes"], [900, "Every 15 minutes"]]
-      .map(([v, l]) => h("option", { value: v, selected: v === d.interval_seconds }, l)));
+    const opts = [[900, "Every 15 minutes"], [3600, "Every hour"], [10800, "Every 3 hours"], [21600, "Every 6 hours (recommended)"], [43200, "Every 12 hours"], [86400, "Daily"]];
+    if (!opts.some(([v]) => v === d.interval_seconds)) opts.unshift([d.interval_seconds, `Every ${fmtDur(d.interval_seconds)} (current)`]);
+    const every = h("select", {}, opts.map(([v, l]) => h("option", { value: v, selected: v === d.interval_seconds }, l)));
     const save = async (run_now) => { const r = await act(() => post("/api/sync", { enabled, interval_seconds: +every.value, run_now }), run_now ? "Sync started" : "Sync settings saved");
       if (r) { close(); setTimeout(pollLive, run_now ? 1500 : 0); } };
     const L = d.last;
     box.append(h("h2", { style: "margin:0" }, "Live sync"),
       h("p", { class: "mute" }, "CareerOS re-checks your enabled job sources in the background and refreshes this window when jobs change. ",
-        "Company job boards (Greenhouse, Lever, Ashby…) are checked at the interval below; keyword-search sites keep their own published limits (1–6 hours) so CareerOS stays within their terms."),
+        "Company job boards (Greenhouse, Lever, Ashby…) are fetched through their public JSON APIs at the interval below; keyword-search sites keep their own published limits (1–6 hours). ",
+        "Failing sources back off automatically, so a long interval keeps hosting costs low."),
       h("div", { class: "grid g2", style: "margin:12px 0" },
         h("div", { class: "card kpi" }, h("div", { class: "l" }, "Last sweep"), h("div", { class: "v", style: "font-size:20px" }, L ? ago(L.finished_at) : "never")),
         h("div", { class: "card kpi" }, h("div", { class: "l" }, "New jobs today"), h("div", { class: "v", style: "font-size:20px" }, L ? L.new_today ?? L.new : 0)),
@@ -268,7 +326,8 @@ function liveDrawer() {
       L ? h("p", { class: "mute" }, `Last sweep: ${L.checked} checked, ${L.synced} refreshed, ${L.new} new, ${L.updated} updated, ${L.closed} closed, ${L.errors} errors`
         + (L.deferred ? `, ${L.deferred} deferred to the next sweep` : "") + (L.sweeps_today ? ` · ${L.sweeps_today} sweeps today` : "") + ".") : null,
       L && L.errors_detail && Object.keys(L.errors_detail).length ? h("div", { class: "warnbox" }, Object.entries(L.errors_detail).map(([k, v]) => h("div", {}, `${k}: ${v}`))) : null,
-      !d.worker.alive ? h("div", { class: "warnbox" }, "The background worker is not running. Restart CareerOS.") : d.worker.paused ? h("div", { class: "warnbox" }, "The background worker is paused (Queue & schedules → Resume worker).") : null,
+      !d.worker.alive ? h("div", { class: "warnbox" }, "No worker heartbeat in the last 90 seconds. Restart CareerOS.")
+        : d.worker.paused ? h("div", { class: "warnbox" }, `The background worker was paused${d.worker.pause && d.worker.pause.by ? " by " + maskIdentity(d.worker.pause.by) : ""}${d.worker.pause && d.worker.pause.at ? " " + ago(d.worker.pause.at) : ""}. Resume it on Live status.`) : null,
       h("div", { class: "card", style: "margin-top:12px" }, h("h3", {}, "Settings"),
         h("div", { class: "row sp" }, "Auto-sync", isAdmin ? toggle(enabled, (v) => (enabled = v)) : tag(d.enabled ? "on" : "off", d.enabled ? "good" : "")),
         field("Check company job boards", every),
@@ -286,9 +345,9 @@ function liveDrawer() {
 
 async function go(id) {
   state.page = id; state.onLive = null; location.hash = id; document.title = `${TITLES[id] || "CareerOS"} · CareerOS`;
-  document.querySelectorAll(".nav a").forEach((a) => { const on = a.dataset.p === id; a.classList.toggle("on", on); if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); });
+  markNav(id);
   const page = $("#page"); page.replaceChildren(skeleton());
-  api("/api/overview").then((o) => { const b = $("#inbox-badge"); if (b) { b.textContent = o.awaiting_approval; b.hidden = !o.awaiting_approval; } }).catch(() => {});
+  api("/api/overview").then((o) => setInboxBadge(o.awaiting_approval)).catch(() => {});
   try { const view = await PAGES[id](); if (state.page === id) page.replaceChildren(view); }
   catch (e) { page.replaceChildren(empty("Something went wrong", e.message)); }
 }
@@ -342,6 +401,11 @@ function palette() {
   const entries = [
     ...Object.entries(TITLES).filter(([id]) => !(Prefs.get("mode") === "simple" && Prefs.isAdvancedPage(id))).map(([id, t]) => ({ g: "Navigate", t, i: id, hint: groupOf[id], f: () => go(id) })),
     { g: "Actions", t: "Run autopilot", i: "bolt", hint: "Find · score · prepare", f: runAutopilot },
+    { g: "Actions", t: "Approve top matches…", i: "check", hint: "Review deck · you confirm each", f: approveTopN },
+    { g: "Actions", t: "Pause autopilot & worker", i: "pause", hint: "Stops background work", f: () => act(() => post("/api/worker/pause", { reason: "user" }), "Worker paused").then(pollLive) },
+    { g: "Actions", t: "Resume worker", i: "play", f: () => act(() => post("/api/worker/resume"), "Worker resumed").then(pollLive) },
+    { g: "Actions", t: "Add job from URL…", i: "plus", hint: "Greenhouse, Lever, Ashby…", f: addJobFromUrl },
+    { g: "Actions", t: "Switch profile / view as…", i: "user", hint: state.user.role === "admin" ? "Admin" : "Profile", f: () => go(state.user.role === "admin" ? "users" : "profile") },
     { g: "Actions", t: "Review approvals", i: "inbox", hint: "Manual", f: () => go("inbox") },
     { g: "Actions", t: "Start a job hunt", i: "hunt", f: () => go("hunt") },
     { g: "Actions", t: "Live sync details", i: "activity", f: liveDrawer },
@@ -421,19 +485,37 @@ function peekApprovals() {
 }
 
 PAGES.home = async () => {
-  const [o, ins, ap, facts, prefs, sy, ai] = await Promise.all([api("/api/overview"), api("/api/insights"), api("/api/autopilot"), api("/api/facts"), api("/api/prefs"),
-    api("/api/sync").catch(() => null), api("/api/ai/status").catch(() => null)]);
-  const top = await api("/api/jobs?limit=6&status=open");
+  const [o, ins, ap, facts, prefs, sy, ai, mailSt] = await Promise.all([api("/api/overview"), api("/api/insights"), api("/api/autopilot"), api("/api/facts"), api("/api/prefs"),
+    api("/api/sync").catch(() => null), api("/api/ai/status").catch(() => null), api("/api/mail/status").catch(() => [])]);
+  const top = await api("/api/jobs?limit=6&status=open&hide_excluded=true&sort=score");
   const apps = Object.fromEntries(o.applications.map((a) => [a.state, a.n]));
+  const F = o.funnel || { discovered: o.jobs.open, matched: 0, ready: o.awaiting_approval, approved: 0, submitted: 0, interview: 0 };
   const cfg = { ...ap.config, interval: ap.schedule ? ap.schedule.interval_minutes : 0 };
-  const steps = [["Import your resume", facts.length > 0, "profile"], ["Verify your facts", o.facts.verified > 0, "profile"], ["Add job sources", o.sources > 0, "sources"], ["Review approvals", (apps.SUBMITTED_UNVERIFIED || 0) + (apps.SUBMITTED_VERIFIED || 0) > 0, "inbox"]];
   const last = ap.last && ap.last.result ? (() => { try { return JSON.parse(ap.last.result); } catch { return null; } })() : null;
   const sel = h("select", { "aria-label": "Autopilot schedule" }, [[0, "Off"], [60, "Every hour"], [360, "Every 6 hours"], [1440, "Daily"]].map(([v, l]) => h("option", { value: v, selected: v === cfg.interval }, l)));
   const min = h("input", { type: "number", min: 40, max: 100, value: cfg.min_score }), max = h("input", { type: "number", min: 1, max: 50, value: cfg.max_per_run });
   let auto = cfg.auto_prepare;
-  const submittedV = apps.SUBMITTED_VERIFIED || 0, submittedU = apps.SUBMITTED_UNVERIFIED || 0, submitted = submittedV + submittedU;
+  const submittedV = apps.SUBMITTED_VERIFIED || 0, submittedU = apps.SUBMITTED_UNVERIFIED || 0;
 
-  // Open-jobs trend: only the real /api/insights series (days that have data, oldest first).
+  // Activation: what a new user must do before the numbers mean anything.
+  const mailOn = (mailSt || []).some((m) => m.connected);
+  const targetSet = (prefs.target_titles || []).length > 0 && ((prefs.locations || []).length > 0 || prefs.remote_ok) && prefs.salary_floor != null;
+  const activation = [
+    { t: "Upload & verify resume facts", d: o.facts.verified > 0, page: "profile", why: o.facts.verified ? `${o.facts.verified} verified` : o.facts.proposed ? `${o.facts.proposed} waiting for review` : "Import a resume to propose facts" },
+    { t: "Set target role, location & salary", d: targetSet, page: "hunt", why: targetSet ? `${(prefs.target_titles || []).slice(-1)[0]} · ${(prefs.locations || []).join(", ") || "Remote"}` : "Hard filters stop off-target matches" },
+    { t: "Connect AI or mailbox", d: !!(ai && ai.enabled) || mailOn, page: ai && ai.enabled ? "mail" : "ai", optional: true, why: [ai && ai.enabled ? "AI on" : null, mailOn ? "Mailbox connected" : null].filter(Boolean).join(" · ") || "Optional — CareerOS works without both" },
+    { t: "Approve your first 3 tailored applications", d: F.approved >= 3, page: "inbox", why: `${Math.min(F.approved, 3)} of 3 approved` },
+  ];
+  const doneN = activation.filter((a) => a.d).length;
+  const checklist = doneN < activation.length ? h("section", { class: "card activation", "aria-label": "Setup checklist" },
+    h("div", { class: "card-h" }, h("div", {}, h("div", { class: "eyebrow" }, "Get set up"), h("h3", {}, `${doneN} of ${activation.length} done`)),
+      h("div", { class: "meter good act-meter", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": String(activation.length), "aria-valuenow": String(doneN) }, h("i", { style: `width:${(doneN / activation.length) * 100}%` }))),
+    h("ol", { class: "act-list" }, activation.map((a, i) => h("li", { class: "act-item" + (a.d ? " done" : "") },
+      h("span", { class: "act-n" }, a.d ? icon("check") : String(i + 1)),
+      h("div", { class: "act-x" }, h("b", {}, a.t, a.optional ? h("span", { class: "tag" }, "optional") : null), h("span", { class: "mute small" }, a.why)),
+      a.d ? null : h("button", { class: "btn sm" + (activation.findIndex((x) => !x.d) === i ? " pri" : ""), type: "button", onclick: () => go(a.page) }, "Start", icon("arrowR")))))) : null;
+
+  // Real /api/insights series only (days with data, oldest first).
   const days = ins.new_jobs || [], series = days.map((d) => +d.n || 0);
   let delta = null;
   if (series.length >= 3) {
@@ -444,170 +526,390 @@ PAGES.home = async () => {
   const deltaChip = delta ? h("span", { class: "delta " + (delta.pct > 0 ? "up" : delta.pct < 0 ? "down" : "flat"),
     title: `New jobs on ${lastDay.day} compared with the average of the previous ${delta.n} days that had new jobs` },
     delta.pct ? icon(delta.pct > 0 ? "trendUp" : "trendDown") : null, `${delta.pct > 0 ? "+" : ""}${delta.pct}%`) : null;
-  const factTotal = o.facts.verified + o.facts.proposed, factPct = factTotal ? Math.round((o.facts.verified / factTotal) * 100) : null;
+  const pct = (a, b) => b ? `${Math.round((a / b) * 100)}%` : "–";
+  const n = (v) => (+v || 0).toLocaleString();
 
   const kpis = h("div", { class: "grid g4 kpis" },
-    kpiCard({ label: "Open jobs", value: o.jobs.open, iconName: "jobs", extra: deltaChip,
+    kpiCard({ label: "Discovered", value: n(F.discovered), iconName: "jobs", extra: deltaChip, hint: "Open postings from all sources (raw, before your filters)",
       chart: spark(series, { label: series.length > 1 ? `New jobs per day over the last ${series.length} days with activity` : "Not enough history for a trend" }),
-      foot: lastDay ? `${lastDay.n} new on ${lastDay.day}` : "No discovery history yet" }),
-    kpiCard({ label: "Verified facts", value: o.facts.verified, iconName: "shield", hint: "Only verified facts are used in resumes and cover letters.",
-      extra: factPct == null ? null : h("div", { class: "bar good meter", role: "img", "aria-label": `${factPct}% of facts verified` }, h("i", { style: `width:${Math.max(factPct ? 3 : 0, factPct)}%` })),
-      foot: !factTotal ? "Import a resume to propose facts" : o.facts.proposed ? `${o.facts.proposed} awaiting your review · ${factPct}% verified` : "All proposed facts verified" }),
-    kpiCard({ label: "Awaiting approval", value: o.awaiting_approval, iconName: "inbox", tone: o.awaiting_approval ? "warn" : "",
-      onClick: () => go("inbox"), hint: "Open Approvals",
-      foot: o.awaiting_approval ? h("span", { class: "row tight" }, h("i", { class: "dot warn-pulse" }), "Review in Approvals", icon("arrowR")) : "Nothing waiting" }),
-    kpiCard({ label: "Submitted", value: submitted, iconName: "target", tone: submitted ? "" : "ghost",
+      foot: lastDay ? `${n(lastDay.n)} new on ${lastDay.day}` : "No discovery history yet", onClick: () => go("jobs") }),
+    kpiCard({ label: "Matched", value: n(F.matched), iconName: "target", hint: "Strong or possible fit after your hard location/remote/salary filters",
+      foot: F.discovered ? `${pct(F.matched, F.discovered)} of discovered pass your filters` : "Waiting for jobs", onClick: () => { state.jobsView = "best"; go("jobs"); } }),
+    kpiCard({ label: "Ready to approve", value: n(F.ready), iconName: "inbox", tone: F.ready ? "warn" : "",
+      onClick: () => go("inbox"), hint: "Tailored packs waiting for your decision",
+      foot: F.ready ? h("span", { class: "row tight" }, h("i", { class: "dot warn-pulse" }), "Review in Approvals", icon("arrowR")) : "Nothing waiting" }),
+    kpiCard({ label: "Submitted", value: n(F.submitted), iconName: "send", tone: F.submitted ? "" : "ghost",
       hint: "You record submissions yourself; CareerOS never submits on your behalf.",
-      foot: submitted ? `${submittedV} confirmed · ${submittedU} unconfirmed` : "None recorded yet" }));
+      foot: F.submitted ? `${submittedV} confirmed · ${submittedU} unconfirmed · ${F.interview} interview${F.interview === 1 ? "" : "s"}` : "None recorded yet" }));
 
-  const spotlight = o.awaiting_approval ? h("section", { class: "spot", "aria-label": "Applications awaiting approval" },
+  const spotlight = F.ready ? h("section", { class: "spot", "aria-label": "Applications awaiting approval" },
     h("div", { class: "spot-ico" }, icon("inbox")),
     h("div", { class: "spot-x" },
       h("div", { class: "eyebrow" }, "Priority · manual approval"),
-      h("h2", { class: "spot-t" }, `${plural(o.awaiting_approval, "application")} ready for approval`),
+      h("h2", { class: "spot-t" }, `${plural(F.ready, "application")} ready for approval`),
       h("div", { class: "chips spot-chips" },
         h("span", { class: "chip" }, icon("file"), "Tailored resume"),
         h("span", { class: "chip", title: "Cover letters are shown only when they pass evidence checks" }, icon("file"), "Cover letter draft"),
-        h("span", { class: "chip" }, icon("link"), "Apply link"),
+        h("span", { class: "chip" }, icon("out"), "Apply link"),
         h("span", { class: "spot-note" }, "Prepared from your verified facts"))),
     h("div", { class: "spot-acts" },
       h("button", { class: "btn", type: "button", onclick: peekApprovals }, icon("eye"), "Peek top 5"),
-      h("button", { class: "btn pri", type: "button", onclick: () => go("inbox") }, "Review now", icon("arrowR")))) : null;
+      h("button", { class: "btn pri", type: "button", onclick: () => go("inbox") }, "Review now", h("span", { class: "kbd" }, "A")))) : null;
 
-  const syncState = !sy ? null : !sy.worker.alive ? ["Worker down", "bad"] : sy.worker.paused ? ["Paused", "warn"] : !sy.enabled ? ["Off", ""] : sy.running ? ["Syncing", "info"] : ["Live", "good"];
-  const L = sy && sy.last, errs = L && L.errors_detail ? Object.entries(L.errors_detail) : [];
+  const syncState = !sy ? null : !sy.worker.alive ? ["Worker offline", "bad"] : sy.worker.paused ? ["Paused", "warn"] : !sy.enabled ? ["Off", ""] : sy.running ? ["Syncing", "info"] : ["Live", "good"];
+  const L = sy && sy.last;
   const syncCard = sy ? h("div", { class: "card tele" },
     h("div", { class: "card-h" }, h("h3", {}, h("i", { class: "dot " + (sy.enabled && sy.worker.alive && !sy.worker.paused ? "on" : "") }), "Live sync"),
-      tag(syncState[0], syncState[1]), h("button", { class: "btn sm ghost", type: "button", onclick: liveDrawer }, "Details")),
-    h("p", { class: "tele-line" }, sy.enabled ? `Every ${sy.interval_seconds}s · ${sy.sources.enabled} sources on` : "Auto-sync is off.",
+      tag(syncState[0], syncState[1]), h("button", { class: "btn sm ghost", type: "button", onclick: () => go("status") }, "Console")),
+    h("p", { class: "tele-line" }, sy.enabled ? `Every ${fmtDur(sy.interval_seconds)} · ${n(sy.sources.enabled)} sources on` : "Auto-sync is off.",
       sy.sources.failing ? h("span", { class: "bad-t" }, ` · ${sy.sources.failing} failing`) : null),
-    L ? h("p", { class: "tele-line" }, h("b", { class: "num" }, String(L.new_today ?? L.new)), " new today · last sweep ", ago(L.finished_at)) : h("p", { class: "tele-line mute" }, "No sweep has completed yet."),
+    L ? h("p", { class: "tele-line" }, h("b", { class: "num" }, n(L.new_today ?? L.new)), " new today · last sweep ", ago(L.finished_at)) : h("p", { class: "tele-line mute" }, "No sweep has completed yet."),
     h("dl", { class: "tele-grid" },
-      h("div", {}, h("dt", {}, "Sources"), h("dd", {}, `${sy.sources.enabled}/${sy.sources.total}`)),
-      h("div", {}, h("dt", {}, "Checked"), h("dd", {}, L ? String(L.checked ?? "–") : "–")),
-      h("div", {}, h("dt", {}, "Updated"), h("dd", {}, L ? String(L.updated ?? "–") : "–")),
-      h("div", {}, h("dt", {}, "Errors"), h("dd", { class: L && L.errors ? "bad-t" : "" }, L ? String(L.errors ?? "–") : "–"))),
+      h("div", {}, h("dt", {}, "Checked"), h("dd", { class: "num" }, L ? n(L.checked) : "–")),
+      h("div", {}, h("dt", {}, "New"), h("dd", { class: "num" }, L ? n(L.new) : "–")),
+      h("div", {}, h("dt", {}, "Updated"), h("dd", { class: "num" }, L ? n(L.updated) : "–")),
+      h("div", {}, h("dt", {}, "Errors"), h("dd", { class: "num " + (L && L.errors ? "bad-t" : "") }, L ? n(L.errors) : "–"))),
     ai ? h("div", { class: "tele-row" }, h("span", { class: "row tight" }, icon("ai"), "AI engine"),
-      !ai.enabled ? tag("off") : ai.ready ? tag("ready", "good") : tag("paused", "warn")) : null,
-    ai && ai.enabled && !ai.ready ? h("p", { class: "mute small" }, "All AI providers are paused after errors. Job finding and scoring keep working; AI extras resume automatically.") : null,
-    L ? h("div", { class: "health" }, h("div", { class: "eyebrow" }, "Source health · last sweep"),
-      errs.length ? errs.slice(0, 5).map(([k, v]) => h("div", { class: "health-r", title: `${k}: ${v}` }, h("i", { class: "hdot bad" }), h("b", {}, k), h("span", { class: "mute" }, String(v))))
-        : h("div", { class: "health-r" }, h("i", { class: "hdot good" }), h("span", {}, "No source errors reported")),
-      errs.length > 5 ? h("button", { class: "btn ghost sm", type: "button", onclick: liveDrawer }, `+${errs.length - 5} more`) : null) : null) : null;
+      !ai.enabled ? tag("off") : ai.ready ? tag("ready", "good") : tag("paused", "warn")) : null) : null;
 
-  return h("div", { class: "home" },
-    pageHead("Command center", `Good to see you, ${state.user.username}. Autopilot finds, scores and prepares — you approve.`),
-    spotlight,
-    kpis,
-    h("div", { class: "grid g21", style: "margin-top:16px" },
-      h("div", { class: "grid", style: "align-content:start" },
-        h("div", { class: "card matches" }, h("div", { class: "card-h" }, h("h3", {}, "Top matches"), h("span", { class: "mute small num" }, `${top.total} open`),
-          h("button", { class: "btn ghost sm", type: "button", onclick: () => go("jobs") }, "View all", icon("arrowR"))),
-          top.rows.length ? h("div", { class: "job-list" }, top.rows.map(jobRow)) : empty("No jobs yet", "Add sources and run autopilot.", h("button", { class: "btn pri", onclick: () => go("sources") }, "Add sources"))),
-        h("div", { class: "grid g2" },
-          h("div", { class: "card" }, h("h3", {}, "In-demand skills"), ins.demand.length ? bars(ins.demand.slice(0, 8).map((d) => ({ label: d.skill + (d.have ? " ✓" : ""), value: d.jobs })), ins.demand[0].jobs) : h("span", { class: "mute" }, "Needs jobs")),
-          h("div", { class: "card" }, h("h3", {}, "Skill gaps to close"), ins.gaps.length ? bars(ins.gaps.map((d) => ({ label: d.skill, value: d.jobs })), ins.gaps[0].jobs, "gap") : h("span", { class: "mute" }, "No gaps detected")))),
-      h("div", { class: "grid", style: "align-content:start" },
-        syncCard,
-        h("div", { class: "card" }, h("h3", {}, "Getting started"), h("div", { class: "steps" }, steps.map(([t, d, p], i) => h("div", { class: "step" + (d ? " done" : ""), role: "button", tabindex: "0",
-          onclick: () => go(p), onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(p); } }, style: "cursor:pointer" },
-          h("div", { class: "n" }, d ? icon("check") : i + 1), h("span", {}, t), d ? h("span", { class: "sr" }, "(done)") : null)))),
-        h("div", { class: "card" }, h("h3", {}, icon("bolt"), "Autopilot"),
+  const funnelStrip = h("div", { class: "card funnel-strip", "aria-label": "Application funnel" },
+    [["Discovered", F.discovered, "jobs"], ["Matched", F.matched, "jobs"], ["Ready to approve", F.ready, "inbox"], ["Submitted", F.submitted, "pipeline"], ["Interview", F.interview, "pipeline"]]
+      .map(([l, v, page], i, arr) => h("button", { class: "fs-step", type: "button", onclick: () => go(page) },
+        h("span", { class: "fs-l" }, l), h("b", { class: "num" }, n(v)), i ? h("span", { class: "fs-p mute num" }, pct(v, arr[i - 1][1])) : h("span", { class: "fs-p mute" }, "raw"))));
+
+  const matchesCard = h("div", { class: "card matches" }, h("div", { class: "card-h" }, h("h3", {}, "Top matches"), h("span", { class: "mute small num" }, `${n(top.total)} within your filters`),
+          h("button", { class: "btn ghost sm", type: "button", onclick: () => { state.jobsView = "best"; go("jobs"); } }, "View all", icon("arrowR"))),
+          top.rows.length ? h("div", { class: "job-list" }, top.rows.map((j) => jobRow(j))) : empty("No matches within your filters yet",
+            F.discovered ? "Jobs were found but none pass your location, remote and salary filters. Widen them on Job hunt." : "Add sources or start a hunt to discover jobs.",
+            h("button", { class: "btn pri", onclick: () => go(F.discovered ? "hunt" : "sources") }, F.discovered ? "Adjust filters" : "Add sources")));
+  const skillsCard = h("div", { class: "grid g2" },
+          h("div", { class: "card" }, h("h3", {}, "In-demand skills"), ins.demand.length ? bars(ins.demand.slice(0, 8).map((d) => ({ label: d.skill + (d.have ? " ✓" : ""), value: d.jobs })), ins.demand[0].jobs) : empty("No demand data yet", "Appears once jobs are discovered.")),
+          h("div", { class: "card" }, h("h3", {}, "Skill gaps to close"), ins.gaps.length ? bars(ins.gaps.map((d) => ({ label: d.skill, value: d.jobs })), ins.gaps[0].jobs, "gap") : empty("No gaps detected", "Your verified skills cover what matching jobs ask for.")));
+  const autopilotCard = h("div", { class: "card" }, h("h3", {}, icon("bolt"), "Autopilot"),
           h("div", { class: "row sp" }, "Prepare packs automatically", toggle(auto, (v) => (auto = v))),
           field("Minimum fit score", min), field("Max packs per run", max), field("Schedule", sel),
           h("div", { class: "row", style: "margin-top:14px" },
             h("button", { class: "btn", onclick: () => act(() => put("/api/autopilot", { min_score: +min.value, max_per_run: +max.value, auto_prepare: auto, interval_minutes: +sel.value }), "Autopilot settings saved") }, "Save"),
             h("button", { class: "btn pri", "data-autopilot": "", onclick: runAutopilot }, "Run now")),
-          last ? h("p", { class: "mute" }, `Last run ${ago(ap.last.finished_at)}: ${last.prepared?.length || 0} prepared, ${last.failed?.length || 0} need attention.`) : null,
-          h("p", { class: "mute", style: "font-size:12px" }, "Autopilot never approves or submits. Packs stop at your approval.")))));
+          last ? h("p", { class: "mute" }, `Last run ${ago(ap.last.finished_at)}: ${last.prepared?.length || 0} prepared, ${last.failed?.length || 0} need attention`
+            + (last.skipped_company_cap ? `, ${last.skipped_company_cap} skipped (one active application per company)` : "") + ".") : null,
+          h("p", { class: "mute small" }, "Autopilot never approves, sends or submits. At most one active application per company."));
+
+  // Personal layout: sections in the user's order; hidden cards are simply not rendered.
+  const show = (id, node) => (Prefs.homeShown(id) ? node : null);
+  const col = (...nodes) => { const kids = nodes.filter(Boolean); return kids.length ? h("div", { class: "grid", style: "align-content:start" }, kids) : null; };
+  const left = col(show("matches", matchesCard), show("skills", skillsCard)), right = col(show("sync", syncCard), show("autopilot", autopilotCard));
+  const sections = {
+    spotlight: show("spotlight", spotlight), checklist: show("checklist", checklist), kpis: show("kpis", kpis), funnel: show("funnel", funnelStrip),
+    workbench: left && right ? h("div", { class: "grid g21", style: "margin-top:16px" }, left, right) : left || right ? h("div", { style: "margin-top:16px" }, left || right) : null,
+  };
+  const body = Prefs.homeOrder().map((id) => sections[id]).filter(Boolean);
+  return h("div", { class: "home" },
+    pageHead("Command center", `Welcome back, ${whoName()}. Autopilot finds, scores and prepares — you approve.`,
+      h("button", { class: "btn ghost sm", type: "button", onclick: customizeHome, title: "Show, hide and reorder these cards" }, icon("layers"), "Customize")),
+    ...(body.length ? body : [empty("Every card is hidden", "Choose what to show on your Command center.", h("button", { class: "btn pri", type: "button", onclick: customizeHome }, "Customize layout"))]));
 };
 
-function jobRow(j) {
-  const title = ATTRIBUTION_SOURCES[j.provider] && j.url
-    ? h("a", { href: j.url, target: "_blank", rel: "noopener noreferrer", class: "job-link",
-      onclick: (e) => e.stopPropagation() }, j.title)
+const HOME_LABELS = { spotlight: "Priority banner", checklist: "Setup checklist", kpis: "KPI cards", funnel: "Funnel strip", workbench: "Workbench (two columns)",
+  matches: "Top matches", skills: "Skills in demand & gaps", sync: "Live sync telemetry", autopilot: "Autopilot controls" };
+const HOME_WORKBENCH = ["matches", "skills", "sync", "autopilot"];
+// Show/hide and reorder Command center sections. Used in the Customize drawer and on Appearance & device.
+function homeLayoutEditor() {
+  const box = h("div", { class: "lay-ed" });
+  let focusK = null;
+  const tog = (id) => {
+    const hidden = Prefs.get("homeHidden");
+    const sw = toggle(!hidden.includes(id), (on) => { focusK = `${id}:sw`; Prefs.set({ homeHidden: on ? Prefs.get("homeHidden").filter((x) => x !== id) : [...Prefs.get("homeHidden"), id] }); });
+    sw.setAttribute("aria-label", `Show ${HOME_LABELS[id]}`); sw.dataset.k = `${id}:sw`;
+    return sw;
+  };
+  const paint = () => {
+    const order = Prefs.homeOrder();
+    const move = (i, d) => { const o = [...order], j = i + d; [o[i], o[j]] = [o[j], o[i]]; focusK = `${order[i]}:${d}`; Prefs.set({ homeOrder: o }); };
+    box.replaceChildren(h("ol", { class: "lay-list" }, order.map((id, i) => h("li", { class: "lay-item" + (id !== "workbench" && !Prefs.homeShown(id) ? " off" : "") },
+      h("div", { class: "lay-move" },
+        h("button", { class: "btn ghost sm icon-btn", type: "button", "data-k": `${id}:-1`, disabled: i === 0, "aria-label": `Move ${HOME_LABELS[id]} up`, onclick: () => move(i, -1) }, icon("arrowUp")),
+        h("button", { class: "btn ghost sm icon-btn", type: "button", "data-k": `${id}:1`, disabled: i === order.length - 1, "aria-label": `Move ${HOME_LABELS[id]} down`, onclick: () => move(i, 1) }, icon("arrowDown"))),
+      h("div", { class: "lay-x" }, h("b", {}, HOME_LABELS[id]),
+        id === "workbench" ? h("div", { class: "lay-sub" }, HOME_WORKBENCH.map((c) => { const sw = tog(c); return h("label", { class: "lay-c" + (Prefs.homeShown(c) ? "" : " off"), onclick: (e) => { if (!e.target.closest(".sw")) sw.click(); } }, sw, h("span", {}, HOME_LABELS[c])); })) : null),
+      id === "workbench" ? null : tog(id)))),
+      Prefs.atDefaults(Prefs.GROUPS.home) ? null : h("button", { class: "btn ghost sm", type: "button", style: "margin-top:8px", onclick: () => Prefs.resetKeys(Prefs.GROUPS.home) }, icon("reset"), "Restore default layout"));
+    if (focusK) { const k = focusK; focusK = null; const [id, d] = k.split(":"); const b = box.querySelector(`[data-k="${k}"]`) || box.querySelector(`[data-k="${id}:${-d}"]`); if (b && !b.disabled) b.focus(); }
+  };
+  paint();
+  const off = Prefs.on(() => { if (!box.isConnected) { off(); return; } paint(); });
+  return box;
+}
+function customizeHome() {
+  drawer((box, close) => box.append(h("h2", { style: "margin:0 0 4px" }, "Customize Command center"),
+    h("p", { class: "mute" }, "Show, hide and reorder sections. Changes apply instantly and sync to your account."), homeLayoutEditor(),
+    h("p", { class: "mute small", style: "margin-top:12px" }, "More personalisation (navigation, identity, jobs list, matching weights) lives in ", h("a", { href: "#mysettings", onclick: (e) => { e.preventDefault(); close(); go("mysettings"); } }, "Appearance & device"), ".")));
+}
+// Re-render the Command center when its layout changes (from the drawer, settings or another device).
+let homeSig = "", homeT = null;
+Prefs.on(() => {
+  const sig = JSON.stringify([Prefs.get("homeOrder"), Prefs.get("homeHidden"), Prefs.get("displayName"), Prefs.get("maskIdentity")]);
+  if (sig === homeSig) return;
+  homeSig = sig;
+  if (state.page !== "home" || !$("#page")) return;
+  clearTimeout(homeT);
+  homeT = setTimeout(() => PAGES.home().then((v) => { if (state.page === "home") $("#page").replaceChildren(v); }).catch(() => {}), 250);
+});
+
+// ---------- Match breakdown (shared by rows, inspector and approvals) ----------
+const MATCH_PARTS = [["skills", "Skills"], ["experience", "Experience"], ["location", "Location"], ["salary", "Salary"], ["freshness", "Freshness"], ["title", "Title"]];
+function matchTooltip(m) {
+  if (!m) return "Not scored yet";
+  const parts = MATCH_PARTS.filter(([k]) => m[k] != null).map(([k, l]) => `${l} ${m[k]}%`);
+  const miss = (m.missing_skills || []).slice(0, 6);
+  return [parts.join(" · "), miss.length ? `Missing: ${miss.join(", ")}` : "", (m.hard_fail || []).length ? `Blocked: ${m.hard_fail.join("; ")}` : "",
+    (m.needs_check || []).length ? `Check: ${m.needs_check.join("; ")}` : ""].filter(Boolean).join("\n");
+}
+function matchBars(m) {
+  if (!m) return h("p", { class: "mute" }, "This job has not been scored yet.");
+  return h("div", { class: "mbars" }, MATCH_PARTS.map(([k, l]) => h("div", { class: "mbar" + (m[k] == null ? " na" : "") },
+    h("span", { class: "mbar-l" }, l),
+    h("div", { class: "meter " + (m[k] == null ? "" : m[k] >= 70 ? "good" : m[k] >= 40 ? "warn" : "bad") }, h("i", { style: `width:${m[k] == null ? 0 : Math.max(2, m[k])}%` })),
+    h("span", { class: "mbar-v num" }, m[k] == null ? "n/a" : `${m[k]}%`))));
+}
+function salaryText(j) {
+  const v = j.salary_max || j.salary_min;
+  if (!v) return null;
+  try { return new Intl.NumberFormat(undefined, { style: "currency", currency: j.salary_currency || "USD", notation: "compact", maximumFractionDigits: 1 }).format(v); } catch { return `${v} ${j.salary_currency || ""}`; }
+}
+async function approveApp(appId, label) {
+  if (!(await confirmBox(`Approve the tailored application for ${label}? You still apply on the employer's page yourself.`, "Approve"))) return false;
+  return !!(await act(() => post(`/api/applications/${appId}/transition`, { to: "APPROVED", note: "approved by user" }), "Approved"));
+}
+async function approveTopN() {
+  const v = await modal("Review top matches", [{ label: "How many applications to review now?", type: "number", value: "3" }], "Open review deck");
+  if (!v) return;
+  state.reviewDeck = Math.max(1, Math.min(20, +v[0] || 3));
+  go("inbox");
+}
+async function addJobFromUrl() {
+  const v = await modal("Add a job from its link", [{ label: "Job posting URL", placeholder: "https://job-boards.greenhouse.io/company/jobs/123" }], "Import");
+  if (!v || !v[0]) return;
+  const r = await act(() => post("/api/jobs/import", { url: v[0] }));
+  if (r) { toast(`Added "${r.title}" — fit ${r.score ?? "–"} (${r.verdict || "unscored"})`); jobDrawer(r.job_id); }
+}
+
+function jobRow(j, opts = {}) {
+  const title = ATTRIBUTION_SOURCES[j.provider] && j.url && !opts.compact
+    ? h("a", { href: j.url, target: "_blank", rel: "noopener noreferrer", class: "job-link", onclick: (e) => e.stopPropagation() }, j.title)
     : h("span", {}, j.title);
   const fresh = j.first_seen_at && Date.now() - new Date(j.first_seen_at) < 86400000;
-  const remote = j.remote === 1 || j.remote === true;
-  const review = h("button", { class: "btn sm", type: "button", "aria-label": `Review ${j.title}`, onclick: (e) => { e.stopPropagation(); jobDrawer(j.id); } }, icon("eye"), "Review");
-  const tailor = j.app_state ? null : h("button", { class: "btn sm", type: "button", title: "Prepare a tailored resume pack. It waits for your approval.",
-    onclick: async (e) => { e.stopPropagation(); const r = await act(() => post(`/api/jobs/${j.id}/prepare`), "Application pack prepared"); if (r) go("inbox"); } }, icon("spark"), "Tailor");
-  return h("div", { class: "job", onclick: () => jobDrawer(j.id) }, monogram(j.company, 34), ring(j.score, 42),
+  const remote = j.remote === 1 || j.remote === true, sal = salaryText(j), m = j.match_summary;
+  const open = opts.onOpen || (() => jobDrawer(j.id));
+  const acts = [];
+  if (j.app_state === "AWAITING_APPROVAL" && j.app_id && canWrite()) acts.push(h("button", { class: "btn sm good", type: "button", "aria-label": `Approve ${j.title}`,
+    onclick: async (e) => { e.stopPropagation(); if (await approveApp(j.app_id, `${j.title} at ${j.company}`)) (opts.onChange || refresh)(); } }, icon("check"), "Approve"));
+  acts.push(h("button", { class: "btn sm", type: "button", "aria-label": `Review ${j.title}`, onclick: (e) => { e.stopPropagation(); open(); } }, icon("eye"), "Review"));
+  if (!j.app_state && canWrite()) acts.push(h("button", { class: "btn sm", type: "button", title: "Prepare a tailored resume pack. It waits for your approval.",
+    onclick: async (e) => { e.stopPropagation(); const r = await act(() => post(`/api/jobs/${j.id}/prepare`), "Application pack prepared"); if (r) (opts.onChange || (() => go("inbox")))(); } }, icon("spark"), "Tailor"));
+  return h("div", { class: "job" + (opts.selected ? " sel" : ""), tabindex: opts.compact ? "0" : null, "data-id": j.id, onclick: open,
+    onkeydown: opts.compact ? (e) => { if (e.key === "Enter") open(); } : null },
+    monogram(j.company, 34), h("span", { class: "ring-tip", title: matchTooltip(m) }, ring(j.score, 42)),
     h("div", { class: "x" }, h("div", { class: "t" }, title, fresh ? h("span", { class: "tag brand new" }, "new") : null),
-      h("div", { class: "m" }, [j.company, j.location, ATTRIBUTION_SOURCES[j.provider] || j.provider, j.first_seen_at ? `seen ${ago(j.first_seen_at)}` : null].filter(Boolean).join(" · ")),
-      remote ? h("div", { class: "chips job-chips" }, tag("remote", "info")) : null),
+      h("div", { class: "m" }, [j.company, ATTRIBUTION_SOURCES[j.provider] || j.provider, j.first_seen_at ? `seen ${ago(j.first_seen_at)}` : null].filter(Boolean).join(" · ")),
+      h("div", { class: "chips job-chips" }, j.location ? h("span", { class: "chip loc" }, icon("pin"), j.location) : null, remote ? tag("remote", "info") : null,
+        sal ? h("span", { class: "chip num" }, icon("coin"), sal) : null, m && (m.hard_fail || []).length ? tag("filtered out", "bad") : null)),
     h("div", { class: "job-side" }, verdictTag(j.verdict), j.app_state ? tag(j.app_state.replaceAll("_", " ").toLowerCase(), stateKind(j.app_state)) : null),
-    h("div", { class: "job-acts" }, review, tailor));
+    opts.compact ? null : h("div", { class: "job-acts" }, acts));
+}
+
+// Line diff (LCS) between the base resume and the tailored one; both are real stored resumes.
+function lineDiff(a, b) {
+  const A = a.split("\n"), B = b.split("\n");
+  if (A.length * B.length > 250000) return B.map((t) => ({ t, k: "same" }));
+  const dp = Array.from({ length: A.length + 1 }, () => new Uint16Array(B.length + 1));
+  for (let i = A.length - 1; i >= 0; i--) for (let k = B.length - 1; k >= 0; k--) dp[i][k] = A[i] === B[k] ? dp[i + 1][k + 1] + 1 : Math.max(dp[i + 1][k], dp[i][k + 1]);
+  const out = []; let i = 0, k = 0;
+  while (i < A.length && k < B.length) {
+    if (A[i] === B[k]) { out.push({ t: A[i], k: "same" }); i++; k++; }
+    else if (dp[i + 1][k] >= dp[i][k + 1]) out.push({ t: A[i++], k: "del" });
+    else out.push({ t: B[k++], k: "add" });
+  }
+  while (i < A.length) out.push({ t: A[i++], k: "del" });
+  while (k < B.length) out.push({ t: B[k++], k: "add" });
+  return out;
+}
+
+// Job inspector: used both by the Jobs master-detail pane and by the slide-over drawer.
+async function jobDetail(id, opts = {}) {
+  const [d, cov, facts] = await Promise.all([api(`/api/jobs/${id}`), api(`/api/jobs/${id}/coverage`), api("/api/facts?status=verified").catch(() => [])]);
+  const j = d.job, bd = d.score ? d.score.breakdown : null, m = bd && bd.summary, app = d.application;
+  const reload = opts.onChange || (() => {});
+  const factBy = Object.fromEntries(facts.filter((f) => f.kind === "skill").map((f) => [String(f.subject).toLowerCase(), f]));
+  const tabs = ["Overview", "Match", "Resume", "Cover letter", "Description"];
+  const panes = {}, tabBtns = [];
+  const body = h("div", { class: "insp-body" });
+  const show = (name) => { tabBtns.forEach((b) => { const on = b.dataset.t === name; b.classList.toggle("on", on); b.setAttribute("aria-selected", String(on)); }); body.replaceChildren(panes[name]()); };
+  const transition = async (to, msg) => { if (await act(() => post(`/api/applications/${app.id}/transition`, { to, note: `${msg} in job inspector` }), msg)) reload(); };
+  const actions = h("div", { class: "insp-acts" },
+    app && app.state === "AWAITING_APPROVAL" && canWrite() ? [
+      h("button", { class: "btn good", type: "button", onclick: async () => { if (await approveApp(app.id, `${j.title} at ${j.company}`)) reload(); } }, icon("check"), "Approve", h("span", { class: "kbd" }, "A")),
+      h("button", { class: "btn", type: "button", onclick: () => transition("WITHDRAWN", "Rejected") }, icon("x"), "Reject"),
+      h("button", { class: "btn ghost", type: "button", onclick: () => transition("SKIPPED", "Skipped") }, "Skip")]
+      : app ? tag(app.state.replaceAll("_", " ").toLowerCase(), stateKind(app.state))
+        : canWrite() ? h("button", { class: "btn pri", type: "button", onclick: async () => { if (await act(() => post(`/api/jobs/${id}/prepare`), "Application pack prepared — waiting for your approval")) reload(); } }, icon("bolt"), "Prepare tailored pack") : null,
+    safeUrl(j.apply_url || j.url) ? h("a", { class: "btn", href: j.apply_url || j.url, target: "_blank", rel: "noopener noreferrer" }, icon("out"), "Apply link") : null,
+    h("button", { class: "btn ghost", type: "button", onclick: () => { state.studioJob = { id: j.id, title: j.title, company: j.company }; go("studio"); } }, icon("studio"), "Edit in Studio"));
+  panes.Overview = () => h("div", {},
+    h("div", { class: "chips" }, verdictTag(d.score?.verdict), j.location ? h("span", { class: "chip" }, icon("pin"), j.location) : null,
+      j.remote ? tag("remote", "info") : null, salaryText(j) ? h("span", { class: "chip num" }, icon("coin"), salaryText(j)) : null, tag(j.provider), tag(j.status, j.status === "open" ? "good" : "warn")),
+    m && (m.hard_fail || []).length ? h("div", { class: "warnbox" }, h("b", {}, "Filtered out by your hard constraints: "), m.hard_fail.join("; ")) : null,
+    m && (m.needs_check || []).length ? h("div", { class: "notebox" }, h("b", {}, "Check before applying: "), m.needs_check.join("; ")) : null,
+    j.injection_flags && j.injection_flags !== "[]" ? h("div", { class: "warnbox" }, "This posting contains text that looks like instructions to an AI. It is ignored.") : null,
+    h("h4", {}, "Match breakdown"), matchBars(m),
+    h("h4", {}, "Verified-fact citations"),
+    cov.covered.length ? h("ul", { class: "cites" }, cov.covered.map((s) => { const f = factBy[String(s).toLowerCase()];
+      return h("li", {}, icon("shield"), h("b", {}, s), h("span", { class: "mute" }, f ? ` · verified fact #${f.id}${f.evidence_count ? ` · ${plural(f.evidence_count, "evidence quote")}` : ""}` : " · verified skill")); }))
+      : empty("No verified skills cited", "Verify facts on Profile so CareerOS can cite them.", h("button", { class: "btn sm", onclick: () => go("profile") }, "Verify facts")),
+    cov.missing.length ? h("div", { style: "margin-top:8px" }, h("span", { class: "mute small" }, "Asked for but not in your verified facts: "), h("div", { class: "chips" }, cov.missing.map((s) => tag(s, "warn")))) : null);
+  panes.Match = () => h("div", {}, matchBars(m),
+    bd ? h("div", { class: "mreasons" }, bd.parts.map((p) => h("div", { class: "row sp" }, h("span", {}, p.component), h("span", { class: "mute" }, p.reason))),
+      bd.gates.length ? h("div", { class: "chips", style: "margin-top:8px" }, bd.gates.map((g) => tag(`${g.gate}: ${g.state}`, g.state === "fail" ? "bad" : "warn"))) : null) : null,
+    canWrite() ? h("button", { class: "btn sm", style: "margin-top:10px", onclick: async () => { if (await act(() => post(`/api/jobs/${id}/analyze`), "AI analysis updated")) reload(); } }, icon("ai"), "Analyze with AI") : null,
+    d.analysis ? h("p", { class: "mute" }, d.analysis.analysis.summary || "") : null);
+  let pack = null;
+  const loadPack = async () => pack || (pack = app ? await api(`/api/applications/${app.id}/pack`).catch(() => null) : null);
+  panes.Resume = () => {
+    const box = h("div", {}, skeleton());
+    (async () => {
+      const p = await loadPack();
+      if (!p || !p.resume_text) return box.replaceChildren(empty("No tailored resume yet", "Prepare a pack to build a resume from your verified facts.", canWrite() && !app ? h("button", { class: "btn pri sm", onclick: async () => { if (await act(() => post(`/api/jobs/${id}/prepare`), "Application pack prepared")) reload(); } }, "Prepare pack") : null));
+      const list = await api("/api/resumes").catch(() => []);
+      const base = list.find((r) => !r.job_id && r.id !== p.resume_id);
+      const baseText = base ? (await api(`/api/resumes/${base.id}`).catch(() => null))?.text : null;
+      const rows = baseText ? lineDiff(baseText, p.resume_text) : p.resume_text.split("\n").map((t) => ({ t, k: "same" }));
+      const adds = rows.filter((r) => r.k === "add").length, dels = rows.filter((r) => r.k === "del").length;
+      box.replaceChildren(h("div", {}, h("div", { class: "row sp" }, h("span", { class: "mute small" }, baseText ? `Compared with “${base.title}”` : "No base resume saved — showing the tailored version"),
+        baseText ? h("span", { class: "num small" }, h("span", { class: "good-t" }, `+${adds}`), " ", h("span", { class: "bad-t" }, `−${dels}`)) : null),
+        h("pre", { class: "diff" }, rows.map((r) => h("div", { class: "dl " + r.k }, h("span", { class: "dm", "aria-hidden": "true" }, r.k === "add" ? "+" : r.k === "del" ? "−" : " "), r.t || " "))),
+        p.resume_valid ? null : h("div", { class: "warnbox" }, "This resume no longer passes evidence validation. Re-prepare it before approving.")));
+    })();
+    return box;
+  };
+  panes["Cover letter"] = () => {
+    const box = h("div", {}, skeleton());
+    loadPack().then((p) => box.replaceChildren(p && p.cover_letter_text
+      ? h("div", {}, h("pre", { class: "rt" }, p.cover_letter_text), h("div", { class: "row" }, h("button", { class: "btn sm", onclick: () => copy(p.cover_letter_text) }, icon("copy"), "Copy")))
+      : empty("No cover letter draft", app ? "Only drafts that pass evidence checks are shown." : "Prepare a pack to draft one from your verified facts.")));
+    return box;
+  };
+  panes.Description = () => h("pre", { class: "rt" }, (j.description || "").slice(0, 8000));
+  const root = h("div", { class: "insp" },
+    h("div", { class: "insp-head" }, monogram(j.company, 40), h("div", { class: "insp-t" }, h("h2", {}, j.title), h("div", { class: "mute" }, [j.company, j.location].filter(Boolean).join(" · "))),
+      h("span", { title: matchTooltip(m) }, ring(d.score ? d.score.score : null, 56)), opts.close ? h("button", { class: "btn ghost icon-btn", "aria-label": "Close", onclick: opts.close }, icon("x")) : null),
+    actions,
+    h("div", { class: "seg tabs", role: "tablist" }, tabs.map((t) => { const b = h("button", { type: "button", role: "tab", "data-t": t, onclick: () => show(t) }, t); tabBtns.push(b); return b; })),
+    body);
+  show("Overview");
+  root.approve = app && app.state === "AWAITING_APPROVAL" ? () => approveApp(app.id, `${j.title} at ${j.company}`).then((ok) => ok && reload()) : null;
+  return root;
 }
 
 async function jobDrawer(id) {
-  const [d, cov] = await Promise.all([api(`/api/jobs/${id}`), api(`/api/jobs/${id}/coverage`)]);
   drawer((box, close) => {
-    const j = d.job, bd = d.score ? d.score.breakdown : null;
-    box.append(h("div", { class: "row sp" }, h("div", {}, h("h2", { style: "margin:0" }, j.title), h("div", { class: "mute" }, [j.company, j.location].filter(Boolean).join(" · "))), ring(d.score ? d.score.score : null, 64)),
-      h("div", { class: "chips", style: "margin:12px 0" }, verdictTag(d.score?.verdict), tag(j.provider), tag(j.status, j.status === "open" ? "good" : "warn")),
-      ATTRIBUTION_SOURCES[j.provider] && j.url
-        ? h("p", { class: "mute" }, "Source: ", h("a", { href: j.url, target: "_blank", rel: "noopener noreferrer" }, ATTRIBUTION_SOURCES[j.provider]))
-        : null,
-      j.injection_flags && j.injection_flags !== "[]" ? h("div", { class: "warnbox" }, "This posting contains text that looks like instructions to an AI. It is ignored.") : null,
-      h("div", { class: "row", style: "margin:10px 0 16px" },
-        d.application ? tag(d.application.state.replaceAll("_", " ").toLowerCase(), stateKind(d.application.state)) : h("button", { class: "btn pri", onclick: async () => { const r = await act(() => post(`/api/jobs/${id}/prepare`), "Application pack prepared"); if (r) { close(); go("inbox"); } } }, icon("bolt"), "Prepare application pack"),
-        h("a", { class: "btn", href: j.url, target: "_blank", rel: "noopener noreferrer" }, icon("out"), "Open posting"),
-        h("button", { class: "btn", onclick: () => { close(); state.studioJob = { id: j.id, title: j.title, company: j.company }; go("studio"); } }, icon("studio"), "Tailor in Studio"),
-        h("button", { class: "btn", onclick: async () => { const r = await act(() => post(`/api/jobs/${id}/analyze`), "AI analysis updated"); if (r) { close(); jobDrawer(id); } } }, "Analyze with AI")),
-      d.analysis ? (() => { const a = d.analysis.analysis;
-        return h("div", { class: "card", style: "margin-bottom:14px" }, h("div", { class: "row sp" }, h("h3", { style: "margin:0" }, "AI analysis"), h("span", { class: "mute" }, `${d.analysis.model}${d.analysis.current ? "" : " · posting changed since"}`)),
-          a.summary ? h("p", {}, a.summary) : null,
-          a.must_have_skills.length ? h("div", {}, h("b", {}, "Must have: "), a.must_have_skills.join(", ")) : null,
-          a.nice_to_have_skills.length ? h("div", {}, h("b", {}, "Nice to have: "), a.nice_to_have_skills.join(", ")) : null,
-          h("div", { class: "chips", style: "margin-top:8px" }, a.min_years_experience != null ? tag(`${a.min_years_experience}+ years`) : null, a.seniority !== "unknown" ? tag(a.seniority) : null,
-            a.remote === true ? tag("remote", "good") : null, a.visa_sponsorship === true ? tag("visa sponsorship", "good") : null, a.red_flags.map((f) => tag(f, "warn"))),
-          d.analysis.dropped.length ? h("details", { class: "mute", style: "margin-top:8px" }, h("summary", { style: "cursor:pointer" }, `${d.analysis.dropped.length} AI claim(s) discarded — not supported by the posting`), d.analysis.dropped.map((x) => h("div", {}, x))) : null); })() : null,
-      bd ? h("div", { class: "card", style: "margin-bottom:14px" }, h("h3", {}, "Why this score"), bars(bd.parts.filter((p) => p.fraction != null).map((p) => ({ label: p.component, value: Math.round(p.fraction * 100) })), 100),
-        bd.parts.map((p) => h("div", { class: "mute" }, `${p.component}: ${p.reason}`)), bd.gates.map((g) => tag(`${g.gate}: ${g.state}`, g.state === "fail" ? "bad" : "warn"))) : null,
-      h("div", { class: "card", style: "margin-bottom:14px" }, h("h3", {}, "Skill coverage"),
-        h("div", { class: "chips" }, cov.covered.map((s) => tag(s, "good")), cov.missing.map((s) => tag(s, "warn"))), cov.required.length ? null : h("span", { class: "mute" }, "No recognisable skills found in this posting.")),
-      h("h3", {}, "Description"), h("pre", { class: "rt" }, (j.description || "").slice(0, 6000)));
+    box.classList.add("wide"); box.append(skeleton());
+    jobDetail(id, { close, onChange: () => { close(); refresh(); } }).then((el) => box.replaceChildren(el)).catch((e) => box.replaceChildren(empty("Couldn't load this job", e.message)));
   });
 }
 
 // ---------- Jobs ----------
+const JOB_VIEWS = {
+  best: { name: "Best matches", f: { status: "open", hide: true, sort: "score" } },
+  new: { name: "New · 24h", f: { status: "open", hide: true, since: 24, sort: "newest" } },
+  remote: { name: "Remote", f: { status: "open", hide: true, remote: true, sort: "score" } },
+  ready: { name: "Ready to approve", f: { status: "open", verdict: "", ready: true, sort: "score" } },
+  all: { name: "All discovered", f: { status: "", hide: false, sort: "newest" } },
+};
 PAGES.jobs = async () => {
-  const q = h("input", { placeholder: "Search title, company, location" }), verdict = h("select", {}, ["", "strong", "possible", "review", "weak", "excluded"].map((v) => h("option", { value: v }, v || "Any fit")));
-  const status = h("select", {}, ["open", "", "stale", "closed"].map((v) => h("option", { value: v }, v || "Any status")));
+  let PAGE = Prefs.get("jobsPageSize");
+  // Saved views live in personal preferences (synced). Views saved by older versions in this browser are carried over once.
+  if (!Object.keys(Prefs.get("jobViews")).length) {
+    try { const legacy = Prefs.sanitizeViews(JSON.parse(localStorage.getItem("careeros.jobViews") || "{}")); if (Object.keys(legacy).length) Prefs.set({ jobViews: legacy }); } catch { /* unreadable legacy views are ignored, not deleted */ }
+  }
+  const saved = { ...Prefs.get("jobViews") }, saveViews = () => Prefs.set({ jobViews: saved });
+  const views = { ...JOB_VIEWS, ...saved };
+  let viewId = state.jobsView && views[state.jobsView] ? state.jobsView : views[Prefs.get("jobsView")] ? Prefs.get("jobsView") : "best"; state.jobsView = null;
+  let f = { q: "", verdict: "", provider: "", since: 0, remote: false, hide: true, status: "open", sort: "score", ...views[viewId].f };
+  if (Prefs.get("jobsSort")) f.sort = Prefs.get("jobsSort");
+  let off = 0, rows = [], selId = null, detail = null;
   const provs = await api("/api/jobs/providers").catch(() => []);
-  const provider = h("select", {}, h("option", { value: "" }, "Any source"), provs.map((p) => h("option", { value: p.provider }, `${ATTRIBUTION_SOURCES[p.provider] || p.provider} (${p.n})`)));
-  const since = h("select", {}, [[0, "Any time"], [1, "New · last hour"], [24, "New · 24 hours"], [168, "New · 7 days"]].map(([v, l]) => h("option", { value: v }, l)));
-  const sort = h("select", {}, [["score", "Best fit"], ["newest", "Newest"], ["company", "Company A–Z"]].map(([v, l]) => h("option", { value: v }, l)));
-  const list = h("div"), count = h("span", { class: "mute" }); let off = 0;
-  const qs = () => `q=${encodeURIComponent(q.value)}&verdict=${verdict.value}&status=${status.value}&provider=${encodeURIComponent(provider.value)}&since_hours=${since.value}&sort=${sort.value}`;
-  const load = async (reset) => {
+  const q = h("input", { class: "fb-q", type: "search", placeholder: "Search title, company, skill…", "aria-label": "Search jobs", value: f.q || "" });
+  const sel = (opts, key, label) => { const el = h("select", { class: "fb-sel", "aria-label": label }, opts.map(([v, l]) => h("option", { value: v, selected: String(f[key] ?? "") === String(v) }, l)));
+    el.onchange = () => { f[key] = el.value; viewId = null; load(true); }; return el; };
+  const chip = (label, key, val = true) => { const b = h("button", { class: "fchip", type: "button", "aria-pressed": "false" }, label);
+    const paint = () => { const on = f[key] === val || (val === true && f[key] === true); b.classList.toggle("on", !!on); b.setAttribute("aria-pressed", String(!!on)); };
+    b.onclick = () => { f[key] = f[key] === val ? (val === true ? false : "") : val; viewId = null; paint(); load(true); }; b.paint = paint; paint(); return b; };
+  const CHIP_DEFS = { strong: ["Strong fit", "verdict", "strong"], remote: ["Remote", "remote"], new: ["New 24h", "since", 24], hide: ["Hide filtered-out", "hide"] };
+  const chips = Prefs.get("jobsChips").map((id) => chip(...CHIP_DEFS[id]));
+  const more = h("div", { class: "fb-more" },
+    sel([["open", "Open"], ["", "Any status"], ["stale", "Stale"], ["closed", "Closed / archived"]], "status", "Status"),
+    sel([["", "Any source"], ...provs.map((p) => [p.provider, `${ATTRIBUTION_SOURCES[p.provider] || p.provider} (${(+p.n).toLocaleString()})`])], "provider", "Source"),
+    sel([["score", "Best fit"], ["newest", "Newest"], ["company", "Company A–Z"]], "sort", "Sort"));
+  const viewBar = h("div", { class: "views", role: "tablist", "aria-label": "Saved views" });
+  const paintViews = () => viewBar.replaceChildren(...Object.entries(views).map(([id, v]) => h("button", { type: "button", role: "tab", class: "view" + (id === viewId ? " on" : ""), "aria-selected": String(id === viewId),
+    onclick: () => { viewId = id; f = { q: "", verdict: "", provider: "", since: 0, remote: false, hide: false, status: "open", sort: "score", ...v.f }; q.value = f.q || ""; chips.forEach((c) => c.paint()); load(true); } },
+    v.name, saved[id] ? h("span", { class: "view-x", role: "button", "aria-label": `Delete view ${v.name}`, onclick: (e) => { e.stopPropagation(); delete saved[id]; delete views[id]; saveViews(); if (viewId === id) viewId = null; paintViews(); } }, "×") : null)),
+    h("button", { class: "view add", type: "button", onclick: async () => { const v = await modal("Save current filters as a view", [{ label: "View name", value: "" }], "Save view"); if (!v || !v[0].trim()) return;
+      const id = "v" + Date.now().toString(36); saved[id] = views[id] = { name: v[0].trim().slice(0, 40), f: { ...f } }; saveViews(); viewId = id; paintViews(); } }, icon("plus"), "Save view"));
+  const list = h("div", { class: "md-list", role: "listbox", "aria-label": "Jobs" }), pane = h("div", { class: "md-pane", "aria-live": "polite" });
+  const count = h("span", { class: "mute small num" }), pager = h("div", { class: "pager" });
+  const qs = () => new URLSearchParams({ q: f.q || "", verdict: f.verdict || "", status: f.status || "", provider: f.provider || "", since_hours: f.since || 0, sort: f.sort || "score",
+    remote: f.remote ? "1" : "", hide_excluded: f.hide ? "true" : "false" }).toString();
+  const open = async (id) => {
+    selId = id; list.querySelectorAll(".job").forEach((el) => el.classList.toggle("sel", +el.dataset.id === id));
+    if (window.matchMedia("(max-width: 1024px)").matches) return jobDrawer(id);
+    pane.replaceChildren(skeleton());
+    try { detail = await jobDetail(id, { onChange: () => load(false, true) }); if (selId === id) pane.replaceChildren(detail); }
+    catch (e) { pane.replaceChildren(empty("Couldn't load this job", e.message)); }
+  };
+  const load = async (reset, keepSel) => {
     if (reset) off = 0;
-    const r = await api(`/api/jobs?limit=50&offset=${off}&${qs()}`);
-    if (reset) list.replaceChildren();
-    r.rows.forEach((j) => list.append(jobRow(j))); off += r.rows.length; count.textContent = `${r.total} jobs`;
-    if (!r.rows.length && reset) list.append(empty("No jobs match", "Adjust filters or add sources."));
+    paintViews();
+    const r = await api(`/api/jobs?limit=${PAGE}&offset=${off}&${qs()}`);
+    rows = f.ready ? r.rows.filter((j) => j.app_state === "AWAITING_APPROVAL") : r.rows;
+    list.replaceChildren(...(rows.length ? rows.map((j) => jobRow(j, { compact: true, selected: j.id === selId, onOpen: () => open(j.id), onChange: () => load(false, true) }))
+      : [empty("No jobs match these filters", f.hide ? "Your hard filters (location, remote, salary) hide some jobs. Try “All discovered”." : "Try a broader search or add sources.",
+        h("button", { class: "btn sm", onclick: () => { viewId = "all"; f = { ...f, ...JOB_VIEWS.all.f, q: "", verdict: "", remote: false, since: 0 }; q.value = ""; chips.forEach((c) => c.paint()); load(true); } }, "Show all discovered"))]));
+    const from = r.total ? off + 1 : 0, to = Math.min(off + PAGE, r.total);
+    count.textContent = `${from.toLocaleString()}–${to.toLocaleString()} of ${r.total.toLocaleString()}`;
+    pager.replaceChildren(h("button", { class: "btn sm", disabled: off === 0, onclick: () => { off = Math.max(0, off - PAGE); load(false); list.scrollTop = 0; } }, "Previous"),
+      h("span", { class: "mute small num" }, `Page ${Math.floor(off / PAGE) + 1} of ${Math.max(1, Math.ceil(r.total / PAGE)).toLocaleString()}`),
+      h("button", { class: "btn sm", disabled: off + PAGE >= r.total, onclick: () => { off += PAGE; load(false); list.scrollTop = 0; } }, "Next"));
+    if (keepSel && selId) open(selId);
+    else if (rows.length && !window.matchMedia("(max-width: 1024px)").matches) open(rows[0].id);
+    else if (!rows.length) pane.replaceChildren(empty("Select a job", "Details, match breakdown and tailored documents appear here."));
   };
-  let t; q.addEventListener("input", () => { clearTimeout(t); t = setTimeout(() => load(true), 250); });
-  verdict.onchange = status.onchange = provider.onchange = since.onchange = sort.onchange = () => load(true);
+  let t; q.addEventListener("input", () => { clearTimeout(t); t = setTimeout(() => { f.q = q.value; viewId = null; load(true); }, 250); });
+  list.addEventListener("keydown", (e) => {
+    if (!/^[jkJK]$/.test(e.key) && e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    e.preventDefault();
+    const i = rows.findIndex((r) => r.id === selId), next = rows[Math.max(0, Math.min(rows.length - 1, i + (/[jJ]|ArrowDown/.test(e.key) ? 1 : -1)))];
+    if (next) { open(next.id); list.querySelector(`[data-id="${next.id}"]`)?.focus(); }
+  });
   await load(true);
-  // Live sync: reload the first page in place with the current filters (only when the user has not paged further).
-  state.onLive = () => { if (off <= 50) load(true).catch(() => {}); };
-  const imported = async (r) => { if (!r) return; toast(`Added "${r.title}" — fit ${r.score ?? "–"} (${r.verdict || "unscored"})`); await load(true); jobDrawer(r.job_id); };
-  const fromLink = async () => {
-    const v = await modal("Add a job from its link", [{ label: "Job posting URL", placeholder: "https://job-boards.greenhouse.io/company/jobs/123" }], "Import");
-    if (v) imported(await act(() => post("/api/jobs/import", { url: v[0] })));
-  };
+  state.onLive = () => { if (off === 0) load(false, true).catch(() => {}); };
   const fromText = async () => {
     const v = await modal("Paste a job description", [{ label: "Job title" }, { label: "Company" }, { label: "Location (optional)" },
       { label: "Link to apply (optional)", placeholder: "https://…" }, { label: "Full job description", type: "textarea" }], "Add job");
-    if (v) imported(await act(() => post("/api/jobs/import", { title: v[0], company: v[1], location: v[2], url: v[3], description: v[4] })));
+    if (!v) return;
+    const r = await act(() => post("/api/jobs/import", { title: v[0], company: v[1], location: v[2], url: v[3], description: v[4] }));
+    if (r) { toast(`Added "${r.title}" — fit ${r.score ?? "–"}`); await load(true); open(r.job_id); }
   };
-  return h("div", {}, pageHead("Jobs", "Every discovered posting, scored against your verified facts.",
-    h("button", { class: "btn pri", onclick: fromLink }, "Add job from link"), h("button", { class: "btn", onclick: fromText }, "Paste description"),
-    h("a", { class: "btn", onclick: () => download("/api/export/jobs.csv", "jobs.csv") }, "Export CSV"), h("button", { class: "btn", onclick: () => act(() => post("/api/jobs/rescore"), "Rescored").then(() => load(true)) }, "Rescore")),
-    h("div", { class: "card" }, h("div", { class: "row", style: "margin-bottom:10px" }, h("div", { style: "flex:1;min-width:200px" }, q), verdict, status, provider, since, sort, count), list,
-      h("div", { style: "text-align:center;margin-top:12px" }, h("button", { class: "btn", onclick: () => load(false) }, "Load more"))));
+  return h("div", { class: "jobs-page" }, pageHead("Jobs", "Every discovered posting, scored against your verified facts and filtered by your hard constraints.",
+    h("button", { class: "btn pri", onclick: addJobFromUrl }, icon("plus"), "Add from link"), h("button", { class: "btn", onclick: fromText }, "Paste description"),
+    h("button", { class: "btn ghost", onclick: () => download("/api/export/jobs.csv", "jobs.csv") }, icon("download"), "CSV"),
+    canWrite() ? h("button", { class: "btn ghost", onclick: () => act(() => post("/api/jobs/rescore"), "Rescored").then(() => load(true)) }, icon("refresh"), "Rescore") : null),
+    viewBar,
+    h("div", { class: "filterbar" }, h("div", { class: "inp-ic fb-search" }, icon("search"), q), h("div", { class: "fchips" }, chips), more),
+    h("div", { class: "md" }, h("div", { class: "md-left card" }, h("div", { class: "md-head" }, count,
+      h("select", { class: "fb-sel sm", "aria-label": "Jobs per page", onchange: (e) => { PAGE = +e.target.value; Prefs.set({ jobsPageSize: PAGE }); load(true); } },
+        [10, 25, 50, 100].map((n) => h("option", { value: n, selected: n === PAGE }, `${n} / page`))),
+      h("span", { class: "mute small" }, h("span", { class: "kbd" }, "J"), h("span", { class: "kbd" }, "K"), " navigate")), list, pager), pane));
 };
 
 // ---------- Job hunt ----------
@@ -661,12 +963,17 @@ PAGES.hunt = async () => {
   paintChips();
 
   const withIcon = (name, input) => h("div", { class: "inp-ic" }, icon(name), input);
-  const quick = [["India", "India"], ["Anywhere", ""]].map(([l, v]) => h("button", { class: "qchip", type: "button", "aria-pressed": "false",
-    onclick: () => { f.location.value = v; paintQuick(); f.location.focus(); } }, l));
+  // Quick chips set an explicit location mode so "Anywhere" clears older place filters instead of silently keeping them.
+  let locMode = "replace";
+  const QUICK = [["India", "India", "replace"], ["Remote", "Remote", "replace"], ["India or Remote", "India", "replace+remote"], ["Anywhere", "", "anywhere"]];
+  const quick = QUICK.map(([l, v, mode]) => h("button", { class: "qchip", type: "button", "aria-pressed": "false",
+    onclick: () => { f.location.value = v; locMode = mode; paintQuick(); f.location.focus(); } }, l));
   const paintQuick = () => quick.forEach((b, n) => {
-    const on = n === 0 ? f.location.value.trim().toLowerCase() === "india" : !f.location.value.trim();
+    const v = f.location.value.trim().toLowerCase(), [, qv, mode] = QUICK[n];
+    const on = mode === "anywhere" ? !v : v === qv.toLowerCase() && mode === locMode;
     b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on));
   });
+  f.location.addEventListener("input", () => { locMode = f.location.value.trim() ? "replace" : "anywhere"; });
   f.location.addEventListener("input", paintQuick); paintQuick();
 
   const yearsMsg = h("div", { class: "f-msg", id: "hunt-years-msg" }), salaryMsg = h("div", { class: "f-msg", id: "hunt-salary-msg" });
@@ -740,7 +1047,9 @@ PAGES.hunt = async () => {
     if (!validate()) return;
     busy = true; go_.disabled = true; go_.classList.add("loading"); go_.setAttribute("aria-busy", "true"); go_.querySelector(".btn-l").textContent = "Starting…";
     try {
-      const r = await act(() => post("/api/hunt", { companies: f.companies.value, role: f.role.value, location: f.location.value,
+      const loc = f.location.value.trim(), remoteOnly = loc.toLowerCase() === "remote";
+      const r = await act(() => post("/api/hunt", { companies: f.companies.value, role: f.role.value, location: loc,
+        location_mode: !loc ? "anywhere" : "replace", ...(locMode === "replace+remote" || remoteOnly ? { remote_ok: true } : locMode === "replace" && loc ? { remote_ok: false } : {}),
         experience_years: f.years.value, salary_min: f.salary.value, salary_currency: f.ccy.value }));
       if (r) { toast(`Hunting: ${r.companies_queued} companies, ${r.searches.length} job searches. Matches will appear in Approvals.`); f.companies.value = ""; chips = []; paintChips(); draw(await api("/api/hunt")); }
     } finally {
@@ -766,8 +1075,8 @@ PAGES.hunt = async () => {
         h("div", {}, lab("Currency", "hunt-ccy"), f.ccy,
           h("div", { class: "f-msg", title: "Salaries in other currencies are converted with daily central-bank rates." }, "Converted with daily central-bank rates"))),
       h("div", { class: "actbar" },
-        h("div", { class: "actbar-x" }, h("span", { class: "row tight" }, icon("shield"), h("b", {}, "Manual approval required before any submission.")),
-          h("span", { class: "mute small" }, "Nothing is approved, submitted, or sent without you."), scan),
+        h("div", { class: "actbar-x trust" }, h("span", { class: "row tight" }, icon("shield"), h("b", {}, "Manual approval required before any submission.")),
+          h("span", { class: "mute small" }, "Location, remote and salary are hard filters · one active application per company · nothing is sent without you."), scan),
         go_)),
     h("div", { style: "margin-top:16px" }, status));
 };
@@ -801,9 +1110,68 @@ PAGES.inbox = async () => {
       h("button", { class: "btn good", onclick: async () => { const v = await modal("Mark as submitted", [{ label: "Confirmation (optional)", placeholder: "Confirmation email, ID, or note", type: "text" }], "I submitted this"); if (v && await act(() => post(`/api/applications/${a.id}/mark-submitted`, { evidence: v[0] }), "Recorded as submitted (unverified)")) refresh(); } }, "I submitted"))));
     return card(a, body); };
   const sent = (a) => card(a, h("div", { class: "row", style: "margin-top:10px" }, a.state === "SUBMITTED_UNVERIFIED" ? h("button", { class: "btn", onclick: async () => { const v = await modal("Verify submission", [{ label: "Evidence", placeholder: "Confirmation email subject, ID, screenshot path…" }], "Verify"); if (v && v[0] && await act(() => post(`/api/applications/${a.id}/transition`, { to: "SUBMITTED_VERIFIED", evidence: v[0] }), "Verified")) refresh(); } }, "Add verification evidence") : tag("verified", "good")));
-  return h("div", {}, pageHead("Approvals", "Nothing is sent without you. Approve, apply on the employer's page, then record it."),
-    section("Waiting for your approval", of("AWAITING_APPROVAL"), waiting), section("Approved — ready to apply", of("APPROVED", "SUBMITTING"), ready), section("Submitted", of("SUBMITTED_UNVERIFIED", "SUBMITTED_VERIFIED"), sent));
+  const queue = of("AWAITING_APPROVAL").sort((x, y) => (y.score ?? -1) - (x.score ?? -1)).slice(0, state.reviewDeck || 999);
+  const deckOn = !!state.reviewDeck; state.reviewDeck = null;
+  const deck = queue.length ? reviewDeck(queue, deckOn) : null;
+  return h("div", {}, pageHead("Approvals", "Nothing is sent without you. Approve, apply on the employer's page, then record it.",
+    queue.length ? h("span", { class: "mute small" }, ...["A approve", "E edit", "R reject", "S skip", "J/K move"].map((k) => h("span", { class: "kbd-hint" }, h("span", { class: "kbd" }, k.split(" ")[0]), " " + k.split(" ").slice(1).join(" ")))) : null),
+    deck || h("div", { style: "margin-bottom:22px" }, empty("Nothing waiting for approval", "Run autopilot or prepare a pack from a job to fill this queue.",
+      h("div", { class: "row" }, h("button", { class: "btn pri", onclick: runAutopilot }, icon("bolt"), "Run autopilot"), h("button", { class: "btn", onclick: () => go("jobs") }, "Browse matches")))),
+    section("Approved — ready to apply", of("APPROVED", "SUBMITTING"), ready), section("Submitted", of("SUBMITTED_UNVERIFIED", "SUBMITTED_VERIFIED"), sent));
 };
+
+// Review deck: one application at a time with the job inspector; keyboard A/E/R/S/J/K. Approval is still a confirmed, single action.
+function reviewDeck(queue, focus) {
+  let i = 0, view = null;
+  const pos = h("span", { class: "mute small num" }), stage = h("div", { class: "deck-stage" });
+  const list = h("div", { class: "deck-list" });
+  const paintList = () => list.replaceChildren(...queue.map((a, n) => h("button", { type: "button", class: "deck-item" + (n === i ? " on" : ""), onclick: () => { i = n; show(); } },
+    ring(a.score, 28), h("span", { class: "deck-t" }, h("b", {}, a.title), h("span", { class: "mute small" }, a.company)))));
+  const next = () => { queue.splice(i, 1); if (!queue.length) return refresh(); i = Math.min(i, queue.length - 1); show(); };
+  const move = (d) => { i = (i + d + queue.length) % queue.length; show(); };
+  const show = async () => {
+    const a = queue[i]; pos.textContent = `${i + 1} of ${queue.length}`; paintList(); stage.replaceChildren(skeleton());
+    try { view = await jobDetail(a.job_id, { onChange: next }); if (queue[i] === a) stage.replaceChildren(view); } catch (e) { stage.replaceChildren(empty("Couldn't load", e.message)); }
+  };
+  const act_ = async (key) => {
+    const a = queue[i]; if (!a) return;
+    if (key === "a" && canWrite()) { if (await approveApp(a.id, `${a.title} at ${a.company}`)) next(); }
+    else if (key === "r" && canWrite()) { if (await act(() => post(`/api/applications/${a.id}/transition`, { to: "WITHDRAWN", note: "rejected in review deck" }), "Rejected")) next(); }
+    else if (key === "s") { toast("Skipped for now — it stays in the queue"); move(1); }
+    else if (key === "e") { state.studioJob = { id: a.job_id, title: a.title, company: a.company }; go("studio"); }
+    else if (key === "j") move(1); else if (key === "k") move(-1);
+  };
+  const onKey = (e) => {
+    if (state.page !== "inbox" || !root.isConnected) { document.removeEventListener("keydown", onKey); return; }
+    const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.target.isContentEditable;
+    if (typing || e.ctrlKey || e.metaKey || e.altKey || document.querySelector(".ov, .pal")) return;
+    const k = e.key.toLowerCase();
+    if ("aersjk".includes(k) && k.length === 1) { e.preventDefault(); act_(k); }
+  };
+  document.addEventListener("keydown", onKey);
+  const btn = (k, label, cls = "") => h("button", { class: "btn sm " + cls, type: "button", onclick: () => act_(k) }, label, h("span", { class: "kbd" }, k.toUpperCase()));
+  const root = h("section", { class: "card deck", "aria-label": "Review deck" },
+    h("div", { class: "card-h" }, h("h3", {}, "Review deck"), pos,
+      h("div", { class: "row" }, btn("k", "Prev", "ghost"), btn("j", "Next", "ghost"), btn("s", "Skip", "ghost"), btn("e", "Edit"), btn("r", "Reject"), btn("a", "Approve", "good"))),
+    h("div", { class: "deck-grid" }, list, stage));
+  show();
+  if (focus) setTimeout(() => root.scrollIntoView({ block: "start" }), 0);
+  return root;
+}
+
+// OAuth redirect health, computed by the server from CAREEROS_PUBLIC_URL / CAREEROS_MAIL_REDIRECT_BASE and proxy headers.
+// Only warns when the redirect really differs from the host serving this page, and names the env var to fix.
+function redirectNotice(diag, uri) {
+  let mismatch, fix = null, base = uri;
+  if (diag) { mismatch = diag.host_match === false || !!diag.fix; fix = diag.fix; base = diag.redirect_base || uri; }
+  else { try { mismatch = new URL(uri).host !== location.host; } catch { mismatch = false; } }
+  if (!mismatch) return null;
+  return h("div", { class: "warnbox redirect-note", role: "status" },
+    h("b", {}, "OAuth redirect needs attention. "),
+    h("span", {}, diag && diag.host_match !== false ? `The redirect base ${base} is not https. ` : `Redirects go to ${base || "an unknown host"} but this page is served from ${location.host}. OAuth cookies are host-specific. `),
+    fix ? h("span", {}, h("code", { class: "mono" }, fix), " ", h("button", { class: "btn sm ghost", type: "button", onclick: () => copy(fix) }, icon("copy"), "Copy"))
+      : h("span", {}, "Open CareerOS at the redirect host, or set CAREEROS_PUBLIC_URL to the address you use."));
+}
 
 // ---------- Shared: review, warnings, assistant ----------
 const safeUrl = (u) => typeof u === "string" && /^https:\/\//i.test(u) ? u : null;
@@ -1136,10 +1504,7 @@ PAGES.mail = async () => {
     return h("div", { class: "mc-prov" }, header, body ? h("div", { class: "mc-prov-body" }, body) : null);
   };
 
-  const wrongOAuthHost = Object.values(info.redirect || {}).some((uri) => {
-    try { return new URL(uri).host !== location.host; } catch { return false; }
-  });
-  const hostNotice = wrongOAuthHost ? h("div", { class: "mc-note warn" }, mcIcon("alert"), h("span", {}, "This browser is using a different host than the OAuth redirect URL. OAuth cookies are host-specific: reopen CareerOS using the exact hostname shown in the redirect URI (for example 127.0.0.1 instead of localhost).")) : null;
+  const hostNotice = redirectNotice(info.diagnostics, Object.values(info.redirect || {})[0]);
   const missing = providers.filter((p) => !p.connected);
   const trustStrip = () => h("div", { class: "mc-trust" }, mcIcon("lock"),
     h("span", {}, "Stored encrypted in local Vault"), h("span", { class: "mc-dotsep", "aria-hidden": "true" }, "·"),
@@ -1464,8 +1829,7 @@ PAGES.linkedin = async () => {
   } else {
     const liId = h("input", { placeholder: "LinkedIn client ID", autocomplete: "off" });
     const liSecret = h("input", { type: "password", autocomplete: "new-password", placeholder: "LinkedIn client secret" });
-    const hostMismatch = (() => { try { return new URL(st.redirect_uri).host !== location.host; } catch { return false; } })();
-    connectCard = h("div", { class: "grid" }, hostMismatch ? h("div", { class: "warnbox" }, "This browser host differs from the OAuth redirect host. Reopen CareerOS using the exact hostname shown in the redirect URI; cookies are host-specific.") : null,
+    connectCard = h("div", { class: "grid" }, redirectNotice(st.diagnostics, st.redirect_uri),
       h("div", { class: "card" }, h("h3", { style: "margin:0 0 6px" }, "Sign in with LinkedIn"),
       st.configured ? [h("p", { class: "mute" }, "Grants your name, email and permission to publish posts you approve."),
         canWrite() ? h("button", { class: "btn pri", onclick: async () => { const r = await act(() => post("/api/linkedin/connect")); if (r?.authorization_url) location.assign(r.authorization_url); } }, icon("linkedin"), "Sign in with LinkedIn") : null]

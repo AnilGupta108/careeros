@@ -326,8 +326,13 @@ def register_connectors(app: FastAPI, db: Database, vault: Vault, mail: MailServ
     # ---------- LinkedIn ----------
     @app.get("/api/linkedin/status")
     def linkedin_status(request: Request, s: dict = Depends(viewer)) -> dict:
+        from ..runtime import redirect_diagnostics
+        from urllib.parse import urlsplit
+        host = request.headers.get("x-forwarded-host") or request.headers.get("host", "")
+        port = urlsplit(linkedin.redirect_base).port or 8765
         return {**linkedin.status(_viewed(s)), "redirect_uri": linkedin.redirect_uri,
-                "current_host": request.headers.get("host", "")}
+                "current_host": request.headers.get("host", ""),
+                "diagnostics": redirect_diagnostics(linkedin.redirect_base, port, host)}
 
     @app.post("/api/linkedin/connect")
     def linkedin_connect(s: dict = Depends(operator)) -> dict:

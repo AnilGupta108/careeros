@@ -9,7 +9,28 @@ from .matching import LEVEL_CREDIT, SKILL_VOCAB, canon, job_terms, mentions, res
 from .resume import render_text, save_resume, validate_resume
 from . import tenancy
 
-DEFAULT_CFG = {"min_score": 60, "max_per_run": 10, "auto_prepare": True}
+DEFAULT_CFG = {"min_score": 60, "max_per_run": 10, "auto_prepare": True, "max_active_per_company": 1}
+ACTIVE_STATES = ("DOCS_READY", "AWAITING_APPROVAL", "APPROVED", "SUBMITTING", "NEEDS_USER", "SUBMITTED_UNVERIFIED")
+
+
+def company_key(name: str | None) -> str:
+    from .discovery.ingest import dedupe_key
+    return dedupe_key(name, "", "").split("|")[0]
+
+
+def busy_companies(db: Database) -> dict[str, int]:
+    """Active applications per company, plus anything submitted in the last 24 hours (the per-company daily cap)."""
+    from datetime import datetime, timedelta, timezone
+    since = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S")
+    counts: dict[str, int] = {}
+    rows = db.query("SELECT j.company FROM applications a JOIN jobs j ON j.id=a.job_id WHERE a.owner_id=current_owner() AND "
+                    f"(a.state IN ({','.join('?' * len(ACTIVE_STATES))}) OR (a.state='SUBMITTED_VERIFIED' AND a.updated_at>=?))",
+                    (*ACTIVE_STATES, since))
+    for row in rows:
+        key = company_key(row["company"])
+        if key:
+            counts[key] = counts.get(key, 0) + 1
+    return counts
 
 
 class PrepareError(ValueError):
@@ -128,18 +149,29 @@ def prepare_matches(db: Database, cfg: dict | None = None) -> dict:
     ai = enrich_candidates(db, cfg["max_per_run"] * 2)  # AI reads the best candidates first, then they are rescored
     if ai.get("analyzed"):
         rescore_all(db)
-    rows = db.query("SELECT j.id FROM jobs j JOIN job_scores s ON s.job_id=j.id AND s.owner_id=current_owner() LEFT JOIN applications a ON a.job_id=j.id AND a.owner_id=current_owner() "
+    cap = int(cfg.get("max_active_per_company") or 0)
+    busy = busy_companies(db) if cap else {}
+    rows = db.query("SELECT j.id, j.company FROM jobs j JOIN job_scores s ON s.job_id=j.id AND s.owner_id=current_owner() LEFT JOIN applications a ON a.job_id=j.id AND a.owner_id=current_owner() "
                     "WHERE j.status='open' AND a.id IS NULL AND s.verdict IN ('strong','possible') AND s.score>=? "
-                    "ORDER BY s.score DESC LIMIT ?", (cfg["min_score"], cfg["max_per_run"]))
+                    "ORDER BY s.score DESC LIMIT ?", (cfg["min_score"], cfg["max_per_run"] * (5 if cap else 1)))
+    skipped_company = 0
     for row in rows:
+        if len(prepared) + len(failed) >= cfg["max_per_run"]:
+            break
+        key = company_key(row["company"])
+        if cap and key and busy.get(key, 0) >= cap:
+            skipped_company += 1
+            continue
         try:
             out = prepare(db, row["id"])
             (prepared if out["valid"] else failed).append(row["id"])
+            if key:
+                busy[key] = busy.get(key, 0) + 1
         except PrepareError as exc:
             failed.append(row["id"])
             if "verify at least one" in str(exc):
                 break
-    return {"prepared": prepared, "failed": failed, "ai": ai}
+    return {"prepared": prepared, "failed": failed, "ai": ai, "skipped_company_cap": skipped_company}
 
 
 def autopilot(db: Database, payload: dict) -> dict:

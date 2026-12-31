@@ -100,6 +100,33 @@ def _mail_expired(mail, vault, user_id: int) -> list[str]:
     return expired
 
 
+def source_health(db: Database, limit: int = 50) -> dict:
+    from .sync import CIRCUIT_THRESHOLD
+    totals = db.one("SELECT COUNT(*) total, COALESCE(SUM(enabled),0) enabled, "
+                    "COALESCE(SUM(enabled=1 AND last_status='error'),0) failing, "
+                    "COALESCE(SUM(enabled=1 AND fail_count>=?),0) circuit_open FROM job_sources", (CIRCUIT_THRESHOLD,))
+    failing = db.query("SELECT id, provider, tenant, company, last_run_at, last_error, fail_count, next_run_at FROM job_sources "
+                       "WHERE enabled=1 AND last_status='error' ORDER BY fail_count DESC, last_run_at DESC LIMIT ?", (limit,))
+    for row in failing:
+        row["last_error"] = str(row.get("last_error") or "")[:240]
+        row["circuit_open"] = (row.get("fail_count") or 0) >= CIRCUIT_THRESHOLD
+    return {**totals, "failing_list": failing}
+
+
+def usage(db: Database) -> dict:
+    """Storage burn against the configured cap plus sweep cadence; real numbers only (no billing estimate)."""
+    from .discovery.catalog import db_bytes, db_cap_bytes
+    from .runtime import detect
+    from .sync import get_config, parallel, sweep_seconds
+    cfg = get_config(db)
+    used, cap = db_bytes(db), db_cap_bytes(db.path)
+    jobs = db.one("SELECT COUNT(*) n FROM jobs WHERE status!='closed'")["n"]
+    return {"db_bytes": used, "db_cap_bytes": cap, "db_share": round(used / cap, 3) if cap else None,
+            "active_jobs": jobs, "low_resource": detect().low_resource,
+            "interval_seconds": cfg["interval_seconds"], "sweep_seconds": sweep_seconds(cfg["interval_seconds"]),
+            "parallel_fetches": parallel()}
+
+
 def live_status(db: Database, worker=None, vault=None, mail=None, linkedin=None, user_id: int | None = None,
                 since: str | None = None) -> dict:
     """Return a bounded operational snapshot with a body- and secret-free activity stream."""
@@ -117,11 +144,17 @@ def live_status(db: Database, worker=None, vault=None, mail=None, linkedin=None,
             worker_list = []
         alive = bool(worker.is_alive())
         paused = bool(worker.paused)
+        pause_info = getattr(worker, "pause_info", None) if paused else None
     else:
-        worker_list, alive, paused = [], False, False
-    failed = db.query("SELECT id,kind,COALESCE(finished_at,created_at) at FROM worker_jobs "
-                       "WHERE status IN ('failed','dead') ORDER BY COALESCE(finished_at,created_at) DESC,id DESC LIMIT 5")
-    recent_failed = [{"id": row["id"], "kind": str(row["kind"])[:60], "at": row["at"]} for row in failed]
+        worker_list, alive, paused, pause_info = [], False, False, None
+    online = sum(1 for w in worker_list if w.get("alive"))
+    week_ago = (now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    failed = db.query("SELECT id,kind,status,attempts,last_error,COALESCE(finished_at,created_at) at FROM worker_jobs "
+                      "WHERE status IN ('failed','dead') AND COALESCE(finished_at,created_at)>=? "
+                      "ORDER BY COALESCE(finished_at,created_at) DESC,id DESC LIMIT 10", (week_ago,))
+    recent_failed = [{"id": row["id"], "kind": str(row["kind"])[:60], "at": row["at"], "status": row["status"],
+                      "attempts": row["attempts"], "error": str(row.get("last_error") or "")[:400], "retryable": True}
+                     for row in failed]
 
     schedules = []
     for row in db.query("SELECT id,name,kind,interval_minutes,last_run_at,enabled FROM schedules ORDER BY id"):
@@ -208,10 +241,14 @@ def live_status(db: Database, worker=None, vault=None, mail=None, linkedin=None,
             attention.append({"kind": "llm_paused", "count": 1,
                               "summary": f"AI provider {str(entry.get('id') or '')[:60]} is paused", "page": "ai"})
 
+    sources = source_health(db)
     return {"generated_at": now_iso(), "since": since,
-            "agent": {"alive": alive, "paused": paused, "workers": worker_list},
+            "agent": {"alive": alive, "paused": paused, "pause": pause_info, "workers": worker_list,
+                      "online": online, "total": len(worker_list)},
             "queue": {"depth": counts.get("queued", 0), "running": counts.get("running", 0),
+                      "state": "paused" if paused else ("running" if counts.get("running") else ("idle" if alive else "offline")),
                       "failed_recent": recent_failed},
+            "sources": sources, "usage": usage(db),
             "schedules": schedules,
             "sync": {"last_sweep": last_sync, "updated_at": sync_row.get("updated_at") if sync_row else None},
             "activity": _activity(db, since), "funnel": funnel, "today": today_counts,

@@ -37,6 +37,7 @@ class Config:
 
 def load_config() -> Config:
     home = Path(os.environ.get("CAREEROS_HOME") or Path.cwd() / "data").resolve()
+    from .runtime import redirect_base
     port = int(os.environ.get("CAREEROS_PORT") or os.environ.get("PORT") or "8765")
     return Config(
         home=home,
@@ -44,5 +45,5 @@ def load_config() -> Config:
         port=port,
         google_oauth_client_id=os.environ.get("CAREEROS_GOOGLE_CLIENT_ID", ""),
         microsoft_oauth_client_id=os.environ.get("CAREEROS_MICROSOFT_CLIENT_ID", ""),
-        mail_redirect_base=os.environ.get("CAREEROS_MAIL_REDIRECT_BASE", f"http://127.0.0.1:{port}"),
+        mail_redirect_base=redirect_base(port)[0],
     )

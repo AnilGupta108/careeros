@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timezone
 from functools import lru_cache
+from urllib.parse import urlsplit
 
 from .db import Database
 from .fx import convert, get_rates
 from .util import now_iso
 from . import tenancy
 
-FORMULA_VERSION = "2"
+FORMULA_VERSION = "3"
 
 ALIASES: dict[str, list[str]] = {
     "javascript": ["js", "ecmascript"], "typescript": ["ts"], "python": ["py"], "golang": ["go lang"],
@@ -57,7 +59,7 @@ def job_terms(text: str) -> list[str]:
     return [t for t in SKILL_VOCAB if _mentions(text, lowered, t)]
 
 
-DEFAULT_WEIGHTS = {"skills": 55, "title": 20, "location": 15, "salary": 10, "experience": 15}
+DEFAULT_WEIGHTS = {"skills": 55, "title": 20, "location": 15, "salary": 10, "experience": 15, "freshness": 5, "timezone": 5}
 YEARS_RE = re.compile(r"(\d{1,2})\s*\+?\s*(?:(?:-|–|to)\s*\d{1,2}\s*\+?\s*)?(?:years?|yrs?)\b(?:[^.\n]{0,40}?\bexperience)?", re.I)
 SENIOR_TITLE = re.compile(r"\b(senior|sr\.?|lead|staff|principal|head|director|architect|manager|vp)\b", re.I)
 
@@ -73,7 +75,60 @@ def required_years(text: str) -> int | None:
 DEFAULT_PREFS: dict = {
     "target_titles": [], "locations": [], "remote_ok": True, "salary_floor": None,
     "exclude_terms": [], "exclude_companies": [], "weights": DEFAULT_WEIGHTS,
+    # Optional hard constraints / soft signals (all off until the user sets them):
+    "work_authorization": [],  # countries the candidate may work in without sponsorship, e.g. ["India"]
+    "needs_sponsorship": False, "salary_strict": False, "timezone": "", "blocked_domains": [],
 }
+
+# Region aliases for hard location checks. Lower-case; matched on word boundaries against the job's location text.
+REGIONS: dict[str, list[str]] = {
+    "india": ["india", "bengaluru", "bangalore", "hyderabad", "pune", "mumbai", "delhi", "new delhi", "ncr", "gurgaon",
+              "gurugram", "noida", "chennai", "kolkata", "ahmedabad", "kochi", "jaipur", "chandigarh", "indore",
+              "coimbatore", "thiruvananthapuram", "trivandrum", "mysore", "mysuru", "bhubaneswar", "nagpur", "visakhapatnam"],
+    "united states": ["united states", "usa", "u.s.", "u.s.a.", "us", "america", "sunnyvale", "bellevue", "seattle",
+                      "san francisco", "sf", "bay area", "new york", "nyc", "boston", "austin", "chicago", "los angeles",
+                      "mountain view", "palo alto", "menlo park", "san jose", "redmond", "denver", "atlanta", "dallas",
+                      "houston", "miami", "washington", "portland", "san diego", "pittsburgh", "philadelphia", "raleigh",
+                      "salt lake city", "phoenix", "minneapolis", "detroit", "nashville", "california", "texas",
+                      "massachusetts", "virginia", "colorado", "florida", "georgia", "illinois", "oregon", "utah",
+                      "north carolina", "new jersey", "pennsylvania", "ohio", "michigan", "minnesota", "arizona"],
+    "canada": ["canada", "toronto", "vancouver", "montreal", "ottawa", "calgary", "waterloo", "ontario", "quebec",
+               "british columbia", "alberta"],
+    "united kingdom": ["united kingdom", "uk", "england", "scotland", "wales", "london", "manchester", "edinburgh",
+                       "cambridge", "oxford", "bristol", "belfast", "glasgow", "leeds"],
+    "philippines": ["philippines", "manila", "makati", "taguig", "cebu", "quezon city", "pasig", "bgc"],
+    "germany": ["germany", "deutschland", "berlin", "munich", "m?nchen", "hamburg", "frankfurt", "cologne", "stuttgart"],
+    "europe": ["europe", "eu", "emea"],
+    "singapore": ["singapore"], "australia": ["australia", "sydney", "melbourne", "brisbane", "perth"],
+    "netherlands": ["netherlands", "amsterdam", "rotterdam"], "ireland": ["ireland", "dublin"],
+    "france": ["france", "paris"], "spain": ["spain", "madrid", "barcelona"], "poland": ["poland", "warsaw", "krakow"],
+    "brazil": ["brazil", "s?o paulo", "sao paulo"], "mexico": ["mexico", "mexico city"], "japan": ["japan", "tokyo"],
+    "united arab emirates": ["uae", "united arab emirates", "dubai", "abu dhabi"], "israel": ["israel", "tel aviv"],
+    "latam": ["latam", "latin america"], "apac": ["apac", "asia pacific"],
+}
+EUROPE = {"germany", "united kingdom", "netherlands", "ireland", "france", "spain", "poland"}
+REGION_PARENTS = {**{r: {"europe"} for r in EUROPE}, "brazil": {"latam"}, "mexico": {"latam"}, "india": {"apac"},
+                  "singapore": {"apac"}, "australia": {"apac"}, "japan": {"apac"}, "philippines": {"apac"}}
+US_STATE_RE = re.compile(r",\s*(AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|"
+                         r"NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC)\b")
+ANYWHERE = {"anywhere", "worldwide", "global", "any", "any location", "remote worldwide", "work from anywhere", "earth"}
+WORLDWIDE_RE = re.compile(r"\b(anywhere|worldwide|global(ly)?|work from anywhere|all countries|any country)\b", re.I)
+REMOTE_WORD_RE = re.compile(r"\b(remote|wfh|work from home|distributed|telecommute)\b", re.I)
+WORK_AUTH_RE = {
+    "united states": re.compile(r"(authori[sz]ed to work in the (u\.?s\.?a?|united states)|u\.?s\.? citizens? only|"
+                                r"must be (a )?u\.?s\.? (citizen|person)|(active|current) (security )?clearance|"
+                                r"green card|must (live|reside|be located) in the (u\.?s|united states))", re.I),
+    "united kingdom": re.compile(r"(right to work in the (uk|united kingdom)|must (live|reside|be located) in the (uk|united kingdom))", re.I),
+    "canada": re.compile(r"(authori[sz]ed to work in canada|must (live|reside|be located) in canada)", re.I),
+    "india": re.compile(r"(authori[sz]ed to work in india|must (live|reside|be located) in india)", re.I),
+}
+NO_SPONSORSHIP_RE = re.compile(r"(no|not|unable to|cannot|can't|won't|will not)\s+(provide\s+|offer\s+)?(visa\s+)?sponsor", re.I)
+TZ_OFFSETS = {"pst": -8, "pdt": -7, "pt": -8, "pacific": -8, "mst": -7, "mt": -7, "mountain": -7, "cst": -6, "ct": -6,
+              "central": -6, "est": -5, "edt": -4, "et": -5, "eastern": -5, "gmt": 0, "utc": 0, "bst": 1, "cet": 1, "cest": 2,
+              "ist": 5.5, "sgt": 8, "jst": 9, "aest": 10}
+TZ_RE = re.compile(r"\b(pst|pdt|pt|mst|mt|cst|ct|est|edt|et|gmt|bst|cet|cest|ist|sgt|jst|aest|pacific|mountain|central|eastern)"
+                   r"\b[^.\n]{0,25}\b(time|hours|timezone|time zone|overlap)", re.I)
+MISSING_SKILLS_LIMIT = 12
 
 
 def _canon_map() -> dict[str, str]:
@@ -119,6 +174,87 @@ def _mentions(text: str, lowered: str, term: str) -> bool:
     return any(f in lowered and _bounded(text, f) for f in forms)
 
 
+@lru_cache(maxsize=2048)
+def regions_in(text: str) -> frozenset:
+    """Regions named in a location string (cities/states/countries), via word-boundary aliases."""
+    lowered = f" {(text or '').lower()} "
+    found = set()
+    for region, aliases in REGIONS.items():
+        for alias in aliases:
+            if re.search(r"(?<![a-z0-9])" + re.escape(alias) + r"(?![a-z0-9])", lowered):
+                found.add(region)
+                break
+    if US_STATE_RE.search(text or ""):
+        found.add("united states")
+    return frozenset(found)
+
+
+def _region_ok(job_regions: frozenset, wanted: set) -> bool:
+    """A job in a wanted region (or its sub-region), or open to a whole area containing a wanted region (EMEA, APAC)."""
+    for region in job_regions:
+        if region in wanted or REGION_PARENTS.get(region, set()) & wanted:
+            return True
+        if any(region in REGION_PARENTS.get(w, set()) for w in wanted):
+            return True
+    return False
+
+
+def location_prefs(prefs: dict) -> tuple[list[str], bool, set]:
+    """(explicit place terms, anywhere?, wanted regions). 'Anywhere'/'Worldwide'/'Remote' never become literal places."""
+    places, anywhere = [], False
+    for raw in prefs.get("locations") or []:
+        term = str(raw or "").strip()
+        low = term.lower()
+        if not term:
+            continue
+        if low in ANYWHERE:
+            anywhere = True
+        elif low in ("remote", "remote only", "wfh"):
+            continue  # a remote preference is expressed by remote_ok, not as a place
+        else:
+            places.append(term)
+    wanted = set()
+    for term in places:
+        wanted |= regions_in(term)
+    return places, anywhere or not places, wanted
+
+
+def _age_days(job: dict) -> float | None:
+    for key in ("posted_at", "first_seen_at"):
+        value = job.get(key)
+        if not value:
+            continue
+        try:
+            dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        return max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 86400)
+    return None
+
+
+def _tz_offset(value: str) -> float | None:
+    v = (value or "").strip().lower()
+    if not v:
+        return None
+    if v in TZ_OFFSETS:
+        return TZ_OFFSETS[v]
+    m = re.match(r"^(?:utc|gmt)?\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?$", v)
+    if m:
+        hours = int(m.group(2)) + int(m.group(3) or 0) / 60
+        return hours if m.group(1) == "+" else -hours
+    if "kolkata" in v or "india" in v:
+        return 5.5
+    return None
+
+
+def _host(url: str | None) -> str:
+    try:
+        return (urlsplit(url or "").hostname or "").lower()
+    except ValueError:
+        return ""
+
+
 def score_job(job: dict, verified_skills: dict[str, str], prefs: dict, fx: dict | None = None) -> dict:
     """Deterministic, explainable fit score. Unknown data is excluded from the denominator, never counted as a fail."""
     prefs = {**DEFAULT_PREFS, **prefs}
@@ -152,15 +288,54 @@ def score_job(job: dict, verified_skills: dict[str, str], prefs: dict, fx: dict 
         parts.append({"component": "title", "weight": weights["title"], "fraction": 1.0 if hit else 0.0,
                       "evidence": hit, "reason": "title matches target" if hit else "title not in targets"})
 
-    loc = (job.get("location") or "").lower()
-    if prefs["remote_ok"] and job.get("remote"):
-        parts.append({"component": "location", "weight": weights["location"], "fraction": 1.0, "reason": "remote"})
-    elif prefs["locations"] and loc:
-        hit = any(l.lower() in loc for l in prefs["locations"])
-        parts.append({"component": "location", "weight": weights["location"], "fraction": 1.0 if hit else 0.0,
-                      "reason": "preferred location" if hit else "outside preferred locations"})
-        if not hit:
-            gates.append({"gate": "location", "state": "unknown" if job.get("remote") is None else "fail"})
+    blocked = [d.strip().lower().lstrip("@.") for d in prefs.get("blocked_domains") or [] if str(d).strip()]
+    if blocked:
+        hosts = {_host(job.get("url")), _host(job.get("apply_url"))} - {""}
+        if any(h == d or h.endswith("." + d) for h in hosts for d in blocked):
+            gates.append({"gate": "blocked domain", "state": "fail"})
+
+    raw_loc = job.get("location") or ""
+    loc = raw_loc.lower()
+    places, anywhere, wanted = location_prefs(prefs)
+    job_regions = regions_in(raw_loc)
+    is_remote = bool(job.get("remote")) or bool(REMOTE_WORD_RE.search(raw_loc))
+    worldwide = bool(WORLDWIDE_RE.search(raw_loc))
+    location_part = None
+    remote_words = {str(t or "").strip().lower() for t in prefs.get("locations") or []} & {"remote", "remote only", "wfh"}
+    remote_only = bool(prefs.get("remote_only")) or (bool(remote_words) and not places)
+    if anywhere and remote_only and not is_remote:
+        location_part = (0.0, "on-site, but you want remote only")
+        gates.append({"gate": "location: remote only", "state": "unknown" if job.get("remote") is None and not loc else "fail"})
+    elif anywhere:
+        if is_remote and prefs["remote_ok"]:
+            location_part = (1.0, "remote")
+    else:
+        place_hit = any(p.lower() in loc for p in places) or (bool(wanted) and _region_ok(job_regions, wanted))
+        if place_hit:
+            location_part = (1.0, "preferred location" + (" (remote)" if is_remote else ""))
+        elif is_remote and prefs["remote_ok"]:
+            if worldwide or not job_regions:
+                location_part = (1.0 if worldwide else 0.8, "remote, open worldwide" if worldwide else "remote; region not stated")
+            else:
+                names = ", ".join(sorted(job_regions))[:80]
+                location_part = (0.0, f"remote but limited to {names}")
+                gates.append({"gate": f"location: remote limited to {names}", "state": "fail"})
+        elif loc:
+            location_part = (0.0, "outside preferred locations")
+            unknown = job.get("remote") is None and not job_regions
+            gates.append({"gate": "location", "state": "unknown" if unknown else "fail"})
+    if location_part:
+        parts.append({"component": "location", "weight": weights["location"], "fraction": location_part[0],
+                      "reason": location_part[1]})
+
+    authorized = {r for a in prefs.get("work_authorization") or [] for r in regions_in(str(a))}
+    if authorized:
+        for region, pattern in WORK_AUTH_RE.items():
+            if region not in authorized and pattern.search(text):
+                gates.append({"gate": f"work authorization: {region}", "state": "fail"})
+                break
+    if prefs.get("needs_sponsorship") and NO_SPONSORSHIP_RE.search(text):
+        gates.append({"gate": "no visa sponsorship", "state": "fail"})
 
     floor, top = prefs["salary_floor"], job.get("salary_max") or job.get("salary_min")
     if floor:
@@ -199,6 +374,21 @@ def score_job(job: dict, verified_skills: dict[str, str], prefs: dict, fx: dict 
         parts.append({"component": "experience", "weight": weights.get("experience", 15), "fraction": 0.2,
                       "reason": f"title suggests a senior role; posting states no years; you have {years:g}"})
 
+    age = _age_days(job)
+    if age is not None:
+        fresh = 1.0 if age <= 7 else 0.8 if age <= 14 else 0.5 if age <= 30 else 0.2
+        parts.append({"component": "freshness", "weight": weights.get("freshness", 5), "fraction": fresh,
+                      "reason": f"posted {int(age)} day(s) ago" + (" (stale)" if age > 30 else "")})
+
+    mine = _tz_offset(prefs.get("timezone") or "")
+    if mine is not None:
+        found = [TZ_OFFSETS[m.group(1).lower()] for m in TZ_RE.finditer(text)]
+        if found:
+            gap = min(abs(mine - off) for off in found)
+            parts.append({"component": "timezone", "weight": weights.get("timezone", 5),
+                          "fraction": 1.0 if gap <= 3 else 0.5 if gap <= 6 else 0.1,
+                          "reason": f"asks for hours {gap:g}h from your time zone"})
+
     scored = [p for p in parts if p["fraction"] is not None]
     total = sum(p["weight"] for p in scored)
     score = round(100 * sum(p["weight"] * p["fraction"] for p in scored) / total, 1) if total else 0.0
@@ -206,12 +396,37 @@ def score_job(job: dict, verified_skills: dict[str, str], prefs: dict, fx: dict 
     unknown = [g for g in gates if g["state"] == "unknown"]
     skills_scored = any(p["component"] == "skills" and p["fraction"] is not None for p in parts)
     verdict = "excluded" if failed else ("review" if unknown or not total or not skills_scored else ("strong" if score >= 70 else "possible" if score >= 40 else "weak"))
-    return {"score": score if not failed else 0.0, "verdict": verdict, "parts": parts, "gates": gates}
+    if unknown and score >= 100:
+        score = 99.0  # an unverified hard constraint never shows as a perfect match
+    pct = {p["component"]: (None if p["fraction"] is None else round(100 * p["fraction"])) for p in parts}
+    wanted_terms = {canon(t) for t in job_terms(text)}
+    missing = sorted(t for t in wanted_terms if t not in skills)[:MISSING_SKILLS_LIMIT]
+    summary = {k: pct.get(k) for k in ("skills", "experience", "location", "salary", "freshness", "title", "timezone")}
+    summary.update({"matched_skills": sorted(matched), "missing_skills": [display(t) for t in missing],
+                    "hard_fail": [g["gate"] for g in failed], "needs_check": [g["gate"] for g in unknown]})
+    return {"score": score if not failed else 0.0, "verdict": verdict, "parts": parts, "gates": gates, "summary": summary}
 
 
 def verified_skill_levels(db: Database) -> dict[str, str]:
     rows = db.query("SELECT subject, level FROM candidate_facts WHERE owner_id=current_owner() AND kind='skill' AND status='verified'")
     return {r["subject"]: r["level"] for r in rows}
+
+
+def clean_weights(weights: object) -> dict:
+    """Validate user-tuned component weights (0-100 each, at least one above zero); missing components keep defaults."""
+    if not isinstance(weights, dict):
+        raise ValueError("weights must be an object")
+    unknown = set(weights) - set(DEFAULT_WEIGHTS)
+    if unknown:
+        raise ValueError(f"unknown weight components: {sorted(unknown)}")
+    out = dict(DEFAULT_WEIGHTS)
+    for k, v in weights.items():
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 100:
+            raise ValueError(f"weight '{k}' must be a number from 0 to 100")
+        out[k] = round(float(v), 1)
+    if not any(out.values()):
+        raise ValueError("at least one weight must be above zero")
+    return out
 
 
 def get_prefs(db: Database) -> dict:

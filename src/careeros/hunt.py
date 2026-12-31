@@ -85,8 +85,15 @@ def start_hunt(db: Database, body: dict, actor: str) -> dict:
     prefs = get_prefs(db)
     if role and role.lower() not in [t.lower() for t in prefs.get("target_titles", [])]:
         prefs["target_titles"] = [*prefs.get("target_titles", []), role]
-    if location and location.lower() not in [l.lower() for l in prefs.get("locations", [])]:
+    mode = str(body.get("location_mode") or "").lower()
+    if mode == "anywhere":
+        prefs["locations"] = []  # an explicit "Anywhere" clears earlier place constraints
+    elif mode == "replace" and location:
+        prefs["locations"] = [location]
+    elif location and location.lower() not in [l.lower() for l in prefs.get("locations", [])]:
         prefs["locations"] = [*prefs.get("locations", []), location]
+    if isinstance(body.get("remote_ok"), bool):
+        prefs["remote_ok"] = body["remote_ok"]
     if salary is not None:
         prefs["salary_floor"], prefs["salary_currency"] = salary, currency
     if experience is not None:

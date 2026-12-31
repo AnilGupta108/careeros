@@ -12,6 +12,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
 from .. import __version__, cloud, status
+from ..runtime import detect, redirect_base, secure_cookies
 from ..util import now_iso
 
 
@@ -84,7 +85,7 @@ def register(app: FastAPI, ctx: dict) -> None:
         if "mfa_token" in result:
             return ctx["mfa_challenge_response"](response, result["mfa_token"])
         response.set_cookie("careeros_session", result["token"], httponly=True, samesite="strict", max_age=12 * 3600,
-                            path="/", secure=os.environ.get("CAREEROS_SECURE_COOKIES") == "1")
+                            path="/", secure=secure_cookies())
         return {"user": result["user"], "csrf": result["csrf"]}
 
     @app.get("/api/admin/cloud")
@@ -116,9 +117,17 @@ def register(app: FastAPI, ctx: dict) -> None:
         worker_health = status.live_status(db, worker=worker)["agent"]
         base = config.mail_redirect_base or f"http://127.0.0.1:{config.port}"
         booted = getattr(app.state, "started_at", started)
+        deployment = detect()
+        source = redirect_base(config.port)[1]
+        hints = []
+        if deployment.cloud and urlsplit(base).scheme.lower() != "https":
+            hints.append("Set CAREEROS_MAIL_REDIRECT_BASE to your https public origin (e.g. https://<app>.up.railway.app).")
+        if deployment.cloud and not secure_cookies():
+            hints.append("Set CAREEROS_SECURE_COOKIES=1 so session cookies are only sent over HTTPS.")
         return {"version": __version__, "uptime_seconds": max(0, int((datetime.now(timezone.utc) - booted).total_seconds())),
                 "database_bytes": db_bytes, "worker": worker_health,
-                "secure_cookies": os.environ.get("CAREEROS_SECURE_COOKIES") == "1",
+                "secure_cookies": secure_cookies(), "deployment": deployment.public(),
+                "redirect_base": base, "redirect_base_source": source, "fix_hints": hints,
                 "redirect_base_https": urlsplit(base).scheme.lower() == "https", "last_backup": backup}
 
     @app.put("/api/admin/cloud/providers/{name}")

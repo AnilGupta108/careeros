@@ -8,6 +8,7 @@ import time
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 
 from ..mfa import MfaError, TwoFactor
+from ..runtime import secure_cookies
 from ..security import verify_password
 
 IP_WINDOW_SECONDS = 600
@@ -105,5 +106,5 @@ def register(app: FastAPI, ctx: dict) -> None:
             raise fail(exc)
         response.delete_cookie(mfa_cookie, path="/api/login/totp")
         response.set_cookie(session_cookie, result["token"], httponly=True, samesite="strict", max_age=12 * 3600, path="/",
-                            secure=os.environ.get("CAREEROS_SECURE_COOKIES") == "1")
+                            secure=secure_cookies())
         return {"user": result["user"], "csrf": result["csrf"]}

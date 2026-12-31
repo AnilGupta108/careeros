@@ -152,39 +152,106 @@ PAGES.status = async () => {
     render();
   };
   const actionButton = (page) => h("button", { class: "btn sm", onclick: () => go(page) }, `Open ${page}`);
+  const canOperate = () => ["admin", "operator"].includes(state.user?.role);
+  const workerAction = async (action) => {
+    const r = await act(() => post(`/api/worker/${action}`, action === "pause" ? { reason: "user" } : {}), action === "pause" ? "Worker paused" : "Worker resumed");
+    if (r) refresh(false).catch(() => {});
+  };
+  const retryJob = async (id) => { if (await act(() => post(`/api/queue/${id}/retry`), "Queued for retry")) refresh(false).catch(() => {}); };
+  const retrySource = async (id) => { if (await act(() => post(`/api/sources/${id}/run`), "Source check queued")) refresh(false).catch(() => {}); };
+  const bytes = (n) => n == null ? "–" : n >= 1e9 ? (n / 1e9).toFixed(2) + " GB" : n >= 1e6 ? (n / 1e6).toFixed(1) + " MB" : Math.round(n / 1e3) + " KB";
+  const dur = (sec) => !sec ? "–" : sec >= 3600 ? `${+(sec / 3600).toFixed(1)}h` : sec >= 60 ? `${Math.round(sec / 60)}m` : `${sec}s`;
+  const stat = (label, value, tone = "") => h("div", { class: "ops-stat" + (tone ? " " + tone : "") }, h("span", { class: "ops-l" }, label), h("b", { class: "num" }, value));
+  const queueState = (q, agent) => {
+    if (agent.paused) {
+      const p = agent.pause || {}, who = p.reason === "autopilot" ? "Autopilot" : p.by ? `Paused by ${maskIdentity(p.by)}` : "Paused by user";
+      return { label: "Paused", tone: "warn", note: `${who}${p.at ? " · " + ago(p.at) : ""}. Jobs stay queued until you resume.` };
+    }
+    if (!agent.alive) return { label: "Offline", tone: "bad", note: "No worker heartbeat in the last 90 s. Restart the service (Railway → Deployments → Restart)." };
+    if (q.state === "running") return { label: "Processing", tone: "good", note: `${q.running} job(s) running now.` };
+    return { label: "Idle", tone: "idle", note: "Worker online and waiting for work." };
+  };
+  const failureLog = (items) => h("details", { class: "ops-log" },
+    h("summary", {}, icon("chevD"), `${items.length} failure${items.length === 1 ? "" : "s"} in the last 7 days`),
+    items.map((f) => h("div", { class: "ops-log-row" },
+      h("div", { class: "row sp" }, h("span", { class: "mono" }, `#${f.id} ${f.kind}`), h("span", { class: "mute num" }, `${ago(f.at)} · ${f.attempts} attempt${f.attempts === 1 ? "" : "s"}`)),
+      f.error ? h("pre", { class: "ops-err" }, f.error) : h("div", { class: "mute" }, "No error message recorded."),
+      canOperate() && f.retryable ? h("button", { class: "btn sm", onclick: () => retryJob(f.id) }, icon("refresh"), "Retry") : null)));
   const render = () => {
     if (!snapshot) return;
-    const d = snapshot, a = d.ai || {}, q = d.queue || {}, agent = d.agent || {};
-    root.replaceChildren(pageHead("Live status", `Operational snapshot · updated ${ago(d.generated_at)}`, h("button", { class: "btn", onclick: () => refresh(false) }, "Refresh")),
-      h("div", { class: "grid g2" },
-        h("div", { class: "card" }, h("h3", {}, "Worker & queue"), h("div", { class: "chips" },
-          tag(agent.alive ? "Worker online" : "Worker offline", agent.alive ? "good" : "bad"), tag(agent.paused ? "Paused" : "Running", agent.paused ? "warn" : "good"),
-          tag(`${q.depth || 0} queued`), tag(`${q.running || 0} running`), tag(`${(q.failed_recent || []).length} recent failures`, q.failed_recent?.length ? "bad" : "good")),
-          (agent.workers || []).map((w) => h("div", { class: "row sp", style: "margin-top:6px" }, h("span", {}, `${w.name} · ${w.role}`),
-            tag(!w.alive ? "offline" : w.paused ? "paused" : "online", !w.alive ? "bad" : w.paused ? "warn" : "good"))),
-          (q.failed_recent || []).map((w) => h("div", { class: "mute" }, `${w.kind} failed ${ago(w.at)}`)),
-          h("button", { class: "btn sm", style: "margin-top:8px", onclick: () => go("queue") }, "Open queue")),
-        h("div", { class: "card" }, h("h3", {}, "AI health"), h("div", { class: "chips" },
-          tag(a.enabled ? "AI enabled" : "AI off", a.enabled ? "good" : ""), tag(a.ready ? "Provider ready" : "No provider ready", a.ready ? "good" : "warn")),
-          (a.providers || []).map((p) => h("div", { class: "row sp", style: "margin-top:6px" }, h("span", {}, `${p.id} · ${p.provider} · ${p.model}`),
-            tag(!p.enabled ? "off" : p.cooldown ? "paused" : "ready", !p.enabled ? "" : p.cooldown ? "warn" : "good"))),
-          h("div", { class: "mute", style: "margin-top:8px" }, a.last_call ? `Last AI call ${a.last_call.ok ? "succeeded" : "failed"} ${ago(a.last_call.at)} · ${a.last_call.purpose}` : "No AI calls recorded."),
-          h("button", { class: "btn sm", style: "margin-top:8px", onclick: () => go("ai") }, "Open AI settings"))),
+    const d = snapshot, a = d.ai || {}, q = d.queue || {}, agent = d.agent || {}, src = d.sources || {}, u = d.usage || {};
+    const qs = queueState(q, agent), fails = q.failed_recent || [], failing = src.failing_list || [];
+    const share = u.db_share == null ? null : Math.min(1, u.db_share), burnTone = share == null ? "" : share > 0.85 ? "bad" : share > 0.6 ? "warn" : "good";
+    const workerCard = h("div", { class: "card ops" },
+      h("div", { class: "row sp" }, h("h3", {}, "Worker & queue"), h("span", { class: "status-dot " + qs.tone }, qs.label)),
+      h("div", { class: "ops-stats" },
+        stat("Workers online", `${agent.online ?? 0}/${agent.total ?? 0}`, agent.alive ? "" : "bad"),
+        stat("Queued", q.depth || 0), stat("Running", q.running || 0), stat("Failed · 7d", fails.length, fails.length ? "bad" : "")),
+      h("p", { class: "mute ops-note" }, qs.note),
+      (agent.workers || []).length ? h("div", { class: "ops-workers" }, agent.workers.map((w) => h("div", { class: "row sp" },
+        h("span", { class: "mono" }, w.name), h("span", { class: "mute" }, w.current ? `running ${w.current}` : w.role),
+        tag(!w.alive ? "offline" : w.paused ? "paused" : "online", !w.alive ? "bad" : w.paused ? "warn" : "good")))) : null,
+      fails.length ? failureLog(fails) : null,
+      h("div", { class: "row", style: "margin-top:10px" },
+        canOperate() ? (agent.paused ? h("button", { class: "btn sm pri", onclick: () => workerAction("resume") }, icon("play"), "Resume")
+          : h("button", { class: "btn sm", onclick: () => workerAction("pause") }, icon("pause"), "Pause")) : null,
+        h("button", { class: "btn sm ghost", onclick: () => go("queue") }, "Open queue")));
+    const aiCard = h("div", { class: "card ops" },
+      h("div", { class: "row sp" }, h("h3", {}, "AI health"), h("span", { class: "status-dot " + (!a.enabled ? "idle" : a.ready ? "good" : "warn") }, !a.enabled ? "Off" : a.ready ? "Ready" : "Degraded")),
+      (a.providers || []).length ? (a.providers || []).map((p) => h("div", { class: "row sp", style: "margin-top:6px" }, h("span", { class: "mono" }, `${p.id} · ${p.model}`),
+        tag(!p.enabled ? "off" : p.cooldown ? "paused" : "ready", !p.enabled ? "" : p.cooldown ? "warn" : "good")))
+        : h("p", { class: "mute" }, "No AI provider configured. Job discovery and scoring still work without one."),
+      h("div", { class: "mute", style: "margin-top:8px" }, a.last_call ? `Last call ${a.last_call.ok ? "succeeded" : "failed"} ${ago(a.last_call.at)} · ${a.last_call.purpose}` : "No AI calls recorded."),
+      h("button", { class: "btn sm ghost", style: "margin-top:8px", onclick: () => go("ai") }, "Open AI settings"));
+    const usageCard = h("div", { class: "card ops" },
+      h("div", { class: "row sp" }, h("h3", {}, "Cost & quota"), u.low_resource ? tag("Low-resource profile", "info") : tag("Standard profile")),
+      h("div", { class: "ops-l", style: "margin-top:6px" }, "Database storage"),
+      h("div", { class: "meter " + burnTone, role: "meter", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": share == null ? "0" : String(Math.round(share * 100)), "aria-label": "Database storage used" },
+        h("i", { style: `width:${share == null ? 0 : Math.max(2, share * 100)}%` })),
+      h("div", { class: "row sp mute num" }, h("span", {}, bytes(u.db_bytes)), h("span", {}, u.db_cap_bytes ? `cap ${bytes(u.db_cap_bytes)}` : "no cap set")),
+      h("div", { class: "ops-stats", style: "margin-top:10px" },
+        stat("Active jobs", (u.active_jobs ?? 0).toLocaleString()), stat("Source interval", dur(u.interval_seconds)),
+        stat("Sweep every", dur(u.sweep_seconds)), stat("Parallel fetches", u.parallel_fetches ?? "–")),
+      h("p", { class: "mute ops-note" }, "Real usage from this instance. Railway credit burn depends on CPU/RAM time; fewer workers and longer intervals keep it low."));
+    const sourceCard = h("div", { class: "card ops" },
+      h("div", { class: "row sp" }, h("h3", {}, "Source health"),
+        h("div", { class: "chips" }, tag(`${src.enabled || 0} enabled`), tag(`${src.failing || 0} failing`, src.failing ? "bad" : "good"),
+          src.circuit_open ? tag(`${src.circuit_open} circuit open`, "warn") : null)),
+      failing.length ? table([
+        { label: "Source", render: (r) => h("span", {}, h("b", {}, r.company || r.tenant), h("span", { class: "mute" }, ` · ${r.provider}`)) },
+        { label: "Reason", render: (r) => h("span", { class: "ops-reason", title: r.last_error }, r.last_error || "Unknown error") },
+        { label: "Fails", render: (r) => h("span", { class: "num" }, r.fail_count || 1) },
+        { label: "Next try", render: (r) => r.circuit_open ? tag("circuit open", "warn") : h("span", { class: "mute num" }, r.next_run_at ? new Date(r.next_run_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "next sweep") },
+        { label: "", render: (r) => canOperate() ? h("button", { class: "btn sm ghost", onclick: (e) => { e.stopPropagation(); retrySource(r.id); } }, "Retry") : null },
+      ], failing) : empty("All sources healthy", "Every enabled source answered on its last check.", h("button", { class: "btn sm", onclick: () => go("sources") }, "Manage sources")),
+      h("p", { class: "mute ops-note" }, "Failing sources back off exponentially (10 min, doubling); after 5 consecutive failures the circuit opens and the source is retried once a day."));
+    const last = d.sync?.last_sweep;
+    root.replaceChildren(pageHead("Live status", `Operational snapshot · updated ${ago(d.generated_at)}`, h("button", { class: "btn", onclick: () => refresh(false) }, icon("refresh"), "Refresh")),
+      h("div", { class: "grid g3 ops-grid" }, workerCard, aiCard, usageCard),
+      h("div", { class: "card ops", style: "margin-top:12px" },
+        h("div", { class: "row sp" }, h("h3", {}, "Last sync sweep"), h("span", { class: "mute" }, last ? ago(last.finished_at) : "never")),
+        last ? h("div", { class: "ops-stats wide" },
+          stat("Sources checked", last.checked ?? 0), stat("Refreshed", last.synced ?? 0), stat("New jobs", last.new ?? 0, last.new ? "good" : ""),
+          stat("Updated", last.updated ?? 0), stat("Duplicates skipped", last.duplicates ?? 0), stat("Errors", last.errors ?? 0, last.errors ? "bad" : ""),
+          stat("Backing off", last.backing_off ?? 0, last.backing_off ? "warn" : ""), stat("Archived", last.archived ?? 0))
+          : h("p", { class: "mute" }, "No sweep has finished yet.")),
+      h("div", { style: "margin-top:12px" }, sourceCard),
       h("div", { class: "grid g2", style: "margin-top:12px" },
         h("div", { class: "card" }, h("h3", {}, "Application funnel"),
-          h("div", { class: "chips" }, Object.entries(d.funnel || {}).map(([key, value]) => tag(`${key.replaceAll("_", " ")}: ${value}`)))),
+          h("div", { class: "ops-funnel" }, [["discovered", "Discovered"], ["matched", "Matched"], ["awaiting_approval", "Ready to approve"], ["submitted", "Submitted"], ["interview", "Interview"]]
+            .map(([k, l]) => h("div", { class: "funnel-step" }, h("b", { class: "num" }, (d.funnel?.[k] ?? 0).toLocaleString()), h("span", {}, l))))),
         h("div", { class: "card" }, h("h3", {}, "Today"),
           h("div", { class: "chips" }, Object.entries(d.today || {}).map(([key, value]) => tag(`${key.replaceAll("_", " ")}: ${value}`))),
-          d.sync?.last_sweep ? h("div", { class: "mute", style: "margin-top:8px" }, `Last sync sweep ${ago(d.sync.last_sweep.finished_at)} · ${d.sync.last_sweep.new || 0} new jobs`) : null,
           h("div", { class: "mute", style: "margin-top:6px" }, (d.schedules || []).map((s) => `${s.name}: ${s.enabled ? ago(s.next_run_at) : "disabled"}`).join(" · ") || "No schedules configured."))),
       h("div", { class: "grid g2", style: "margin-top:12px;align-items:start" },
         h("div", { class: "card" }, h("div", { class: "row sp" }, h("h3", {}, "Needs your attention"), actionButton("inbox")),
-          d.attention?.length ? d.attention.map((item) => h("div", { class: "row sp", style: "padding:7px 0;border-bottom:1px solid var(--line)" },
-            h("span", {}, item.summary), h("button", { class: "btn sm", onclick: () => go(item.page) }, "Review"))) : empty("All clear", "No urgent attention items right now.")),
+          d.attention?.length ? d.attention.filter((i) => i.kind !== "source").concat(src.failing ? [{ summary: `${src.failing} source(s) failing — see Source health above`, page: "sources" }] : [])
+            .map((item) => h("div", { class: "row sp", style: "padding:7px 0;border-bottom:1px solid var(--line)" },
+              h("span", {}, item.summary), h("button", { class: "btn sm", onclick: () => go(item.page) }, "Review"))) : empty("All clear", "No urgent attention items right now.", h("button", { class: "btn sm", onclick: () => go("jobs") }, "Browse matches"))),
         h("div", { class: "card" }, h("h3", {}, "Recent activity"),
           d.activity?.length ? table([{ label: "When", render: (e) => ago(e.at) }, { label: "Activity", key: "summary" },
             { label: "Status", render: (e) => e.ok === true ? tag("ok", "good") : e.ok === false ? tag("failed", "bad") : tag("pending") }], d.activity)
-            : empty("No recent activity", "Your operational events will appear here."))));
+            : empty("No recent activity", "Run autopilot to discover and prepare your first matches.", h("button", { class: "btn sm pri", onclick: runAutopilot }, "Run autopilot")))));
   };
   try { await refresh(false); } catch (error) { root.replaceChildren(empty("Status unavailable", error.message)); }
   state.onLive = () => refresh(false).catch(() => {});

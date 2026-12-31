@@ -111,6 +111,45 @@ def set_daily_cap(db: Database, cap: int, actor: str) -> int:
     return cap
 
 
+SUPPRESSION_KEY = "outreach.suppressed"
+MAX_SUPPRESSED = 2000
+
+
+def get_suppression(db: Database) -> list[str]:
+    value = _setting(db, SUPPRESSION_KEY, [])
+    return [str(v).strip().lower() for v in value if str(v).strip()] if isinstance(value, list) else []
+
+
+def set_suppression(db: Database, entries: object, actor: str) -> list[str]:
+    """Emails (name@company.com) or whole domains (company.com / @company.com) that must never be emailed."""
+    raw = entries if isinstance(entries, list) else re.split(r"[\s,;]+", str(entries or ""))
+    clean = []
+    for item in raw:
+        v = str(item or "").strip().lower().lstrip("@")
+        if not v:
+            continue
+        if not re.fullmatch(r"[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}|[a-z0-9\-]+(\.[a-z0-9\-]+)+", v):
+            raise ValueError(f"not an email address or domain: {v[:80]}")
+        if v not in clean:
+            clean.append(v)
+    if len(clean) > MAX_SUPPRESSED:
+        raise ValueError(f"at most {MAX_SUPPRESSED} suppression entries")
+    _put_setting(db, SUPPRESSION_KEY, clean, actor)
+    return clean
+
+
+def suppressed(db: Database, email: str) -> str | None:
+    """The matching suppression entry for this address, if any."""
+    email = (email or "").strip().lower()
+    domain = email.rsplit("@", 1)[-1] if "@" in email else ""
+    for entry in get_suppression(db):
+        if "@" in entry and entry == email:
+            return entry
+        if "@" not in entry and domain and (domain == entry or domain.endswith("." + entry)):
+            return entry
+    return None
+
+
 def sent_last_24h(db: Database) -> int:
     since = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     return db.one("SELECT COUNT(*) n FROM outreach WHERE owner_id=current_owner() AND sent_at IS NOT NULL AND sent_at>=?", (since,))["n"]
@@ -598,6 +637,9 @@ def send_outreach(db: Database, mail, user_id: int, oid: int, actor: str, accept
             raise OutreachBlocked(f"this item is {row['status']}, not awaiting approval")
         contact = get_contact(db, row["contact_id"])
         to = check_sendable(contact, accept_unverified)
+        blocked = suppressed(db, to)
+        if blocked:
+            raise OutreachBlocked(f"{blocked} is on your suppression list")
         if not row["body"].strip() or not row["subject"].strip():
             raise ValueError("subject and body are required")
         if PLACEHOLDER_RE.search(row["subject"] + row["body"]):
@@ -823,6 +865,7 @@ def stats(db: Database) -> dict:
     used = sent_last_24h(db)
     return {"counts": counts, "awaiting_approval": counts.get("awaiting_approval", 0), "followups_due": followups_due(db),
             "daily_cap": cap, "sent_24h": used, "remaining_today": max(0, cap - used),
+            "suppressed": len(get_suppression(db)),
             "replied": counts.get("replied", 0), "bounced": counts.get("bounced", 0)}
 
 

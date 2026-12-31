@@ -303,6 +303,14 @@ MIGRATIONS: list[str] = [
     CREATE TRIGGER applications_owner_lock BEFORE UPDATE OF owner_id ON applications WHEN OLD.owner_id IS NOT NULL AND NEW.owner_id IS NOT OLD.owner_id BEGIN SELECT RAISE(ABORT, 'owner_id cannot change'); END;
     CREATE TRIGGER user_settings_owner_lock BEFORE UPDATE OF owner_id ON user_settings WHEN OLD.owner_id IS NOT NULL AND NEW.owner_id IS NOT OLD.owner_id BEGIN SELECT RAISE(ABORT, 'owner_id cannot change'); END;
     """,
+    """
+    -- Source backoff/circuit breaker and cross-source job de-duplication (additive, existing rows keep NULL/0 defaults).
+    ALTER TABLE job_sources ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE job_sources ADD COLUMN next_run_at TEXT;
+    ALTER TABLE jobs ADD COLUMN dedupe_key TEXT;
+    CREATE INDEX IF NOT EXISTS idx_jobs_dedupe ON jobs(dedupe_key);
+    CREATE INDEX IF NOT EXISTS idx_jobs_last_seen ON jobs(status, last_seen_at);
+    """,
 ]
 
 

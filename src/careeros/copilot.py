@@ -5,7 +5,7 @@ import json
 import re
 from typing import Any
 
-from . import autopilot
+from . import autopilot, jobsearch
 from .assist import facts_context
 from .db import Database
 from .llm import LLMError, complete_json
@@ -24,7 +24,10 @@ Never claim that a proposed action was performed. Write actions are proposals on
 only tailor_resume, prepare_application, open_job, or save_job with a known job_id. Do not execute or describe execution.
 Return JSON with reply (string), and optionally tool_calls [{tool,args}] or proposed_actions [{type,job_id,instruction}].
 Available read-only tools: search_jobs, get_job, job_gaps, pipeline_summary, list_facts, insights.
+When job_search is present it is the result of search_jobs run on the question against the same job store as the Jobs
+page: report its total accurately and never say no jobs exist when its total is above zero.
 """
+JOB_INTENT = re.compile(r"\b(jobs?|roles?|positions?|openings?|vacanc(y|ies)|hiring|opportunit(y|ies))\b", re.I)
 
 
 def _limit(value: Any, default: int = 10, maximum: int = 25) -> int:
@@ -51,18 +54,14 @@ def search_jobs(db: Database, args: dict) -> dict:
     query = re.sub(r"\s+", " ", str(args.get("q") or "").strip())[:120]
     title = re.sub(r"\s+", " ", str(args.get("title") or "").strip())[:100]
     location = re.sub(r"\s+", " ", str(args.get("location") or "").strip())[:100]
-    if query:
-        where.append("(j.title LIKE ? OR j.company LIKE ? OR j.location LIKE ? OR j.description LIKE ?)")
-        params.extend([f"%{query}%"] * 4)
+    extra_where, extra_args = jobsearch.filters(query, location=location, description=True,
+                                                remote=args["remote"] if isinstance(args.get("remote"), bool) else None)
+    where += extra_where
+    params += extra_args
     if title:
-        where.append("j.title LIKE ?")
-        params.append(f"%{title}%")
-    if location:
-        where.append("j.location LIKE ?")
-        params.append(f"%{location}%")
-    if isinstance(args.get("remote"), bool):
-        where.append("j.remote=?")
-        params.append(int(args["remote"]))
+        title_where, title_args = jobsearch.filters(title, columns=("title",))
+        where += title_where
+        params += title_args
     verdict = str(args.get("verdict") or "").lower()
     if verdict in {"strong", "possible", "review", "weak", "excluded"}:
         where.append("sc.verdict=?")
@@ -239,6 +238,12 @@ def chat(db: Database, vault, message: str, thread: str = "default") -> dict:
     db.execute("INSERT INTO chat_messages (thread,role,content,meta,created_at) VALUES (?,?,?,?,?)",
                (thread, "user", message, "{}", now_iso()))
     facts = facts_context(db)
+    prefetch = None
+    if JOB_INTENT.search(message):
+        found = search_jobs(db, {"q": message, "limit": 10})
+        prefetch = {"query": message[:200], "total": found["total"],
+                    "jobs": [{k: j.get(k) for k in ("id", "title", "company", "location", "remote", "score", "verdict")}
+                             for j in found["jobs"]]}
     transcript, actions, tool_trace = [], [], []
     job_refs: set[int] = set()
     fact_refs: set[int] = set()
@@ -246,7 +251,10 @@ def chat(db: Database, vault, message: str, thread: str = "default") -> dict:
     model = {}
     tool_rounds = 0
     for turn in range(MAX_TOOL_ROUNDS + 1):
-        user = json.dumps({"question": message, "verified_facts": facts, "tool_results": transcript}, ensure_ascii=False)
+        payload = {"question": message, "verified_facts": facts, "tool_results": transcript}
+        if prefetch is not None:
+            payload["job_search"] = prefetch
+        user = json.dumps(payload, ensure_ascii=False)
         data, model = complete_json(db, vault, SYSTEM, user, purpose="copilot_chat")
         if not isinstance(data, dict):
             data = {}

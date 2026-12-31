@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import copy
 import logging
+import os
 import shutil
 import socket
 import sqlite3
@@ -10,6 +11,7 @@ import sys
 import urllib.request
 
 from .config import load_config
+from .runtime import detect
 
 
 class OAuthAccessLogFilter(logging.Filter):
@@ -104,11 +106,14 @@ def main(argv: list[str] | None = None) -> int:
     from .api.app import create_app
     from .storage import compact_if_needed
     compact_if_needed(config.db_path)
-    print(f"CareerOS on http://{config.host}:{config.port}  (data: {config.home})")
+    print(f"CareerOS on http://{config.host}:{config.port}  (data: {config.home}, mode: {detect().label})")
     log_config = copy.deepcopy(uvicorn.config.LOGGING_CONFIG)
     log_config.setdefault("filters", {})["redact_oauth_query"] = {"()": OAuthAccessLogFilter}
     log_config["handlers"]["access"]["filters"] = ["redact_oauth_query"]
-    uvicorn.run(create_app(config), host=config.host, port=config.port, log_level="info", log_config=log_config)
+    # Railway (and most PaaS) terminate TLS at a proxy: trust X-Forwarded-Proto/For so request.url is https.
+    forwarded = os.environ.get("CAREEROS_FORWARDED_ALLOW_IPS") or ("*" if detect().cloud else "127.0.0.1")
+    uvicorn.run(create_app(config), host=config.host, port=config.port, log_level="info", log_config=log_config,
+                proxy_headers=True, forwarded_allow_ips=forwarded)
     return 0
 
 

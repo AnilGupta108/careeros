@@ -61,6 +61,6 @@ def register(app: FastAPI, ctx: dict) -> None:
     def status_live(since: str | None = Query(default=None, max_length=64), s: dict = Depends(viewer)) -> dict:
         try:
             return status.live_status(db, worker=ctx.get("worker"), vault=vault, mail=ctx.get("mail"),
-                                      linkedin=ctx.get("linkedin"), user_id=s["id"], since=since)
+                                      linkedin=ctx.get("linkedin"), user_id=s.get("owner_id", s["id"]), since=since)
         except ValueError as exc:
             raise HTTPException(400, str(exc))

@@ -14,6 +14,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 from email.utils import parseaddr, parsedate_to_datetime
 
+from . import tenancy
 from .db import Database
 from .llm import complete_json
 from .util import now_iso, parse_iso
@@ -85,19 +86,11 @@ def _text(value: object, limit: int) -> str:
 
 
 def _setting(db: Database, key: str, default=None):
-    row = db.one("SELECT value FROM settings WHERE key=?", (key,))
-    if not row:
-        return default
-    try:
-        return json.loads(row["value"])
-    except ValueError:
-        return default
+    return tenancy.get_setting(db, key, default)
 
 
 def _put_setting(db: Database, key: str, value, actor: str) -> None:
-    db.execute("INSERT INTO settings (key, value, updated_at, updated_by) VALUES (?,?,?,?) ON CONFLICT(key) "
-               "DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at, updated_by=excluded.updated_by",
-               (key, json.dumps(value), now_iso(), actor))
+    tenancy.put_setting(db, key, value, actor)
 
 
 def daily_cap(db: Database) -> int:
@@ -120,7 +113,7 @@ def set_daily_cap(db: Database, cap: int, actor: str) -> int:
 
 def sent_last_24h(db: Database) -> int:
     since = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    return db.one("SELECT COUNT(*) n FROM outreach WHERE sent_at IS NOT NULL AND sent_at>=?", (since,))["n"]
+    return db.one("SELECT COUNT(*) n FROM outreach WHERE owner_id=current_owner() AND sent_at IS NOT NULL AND sent_at>=?", (since,))["n"]
 
 
 def _iso_after(days: float) -> str:
@@ -128,7 +121,7 @@ def _iso_after(days: float) -> str:
 
 
 def _row(db: Database, oid: int) -> dict:
-    row = db.one("SELECT * FROM outreach WHERE id=?", (oid,))
+    row = db.one("SELECT * FROM outreach WHERE id=? AND owner_id=current_owner()", (oid,))
     if not row:
         raise LookupError("outreach item not found")
     row["warnings"] = json.loads(row["warnings"] or "[]")
@@ -175,14 +168,14 @@ def _contact_fields(data: dict, partial: bool = False) -> dict:
 
 
 def get_contact(db: Database, contact_id: int) -> dict:
-    row = db.one("SELECT * FROM contacts WHERE id=?", (contact_id,))
+    row = db.one("SELECT * FROM contacts WHERE id=? AND owner_id=current_owner()", (contact_id,))
     if not row:
         raise LookupError("contact not found")
     return row
 
 
 def find_by_email(db: Database, email: str) -> dict | None:
-    return db.one("SELECT * FROM contacts WHERE lower(email)=lower(?)", (email,)) if email else None
+    return db.one("SELECT * FROM contacts WHERE owner_id=current_owner() AND lower(email)=lower(?)", (email,)) if email else None
 
 
 def create_contact(db: Database, data: dict) -> dict:
@@ -218,7 +211,7 @@ def update_contact(db: Database, contact_id: int, data: dict) -> dict:
         return current
     fields["updated_at"] = now_iso()
     sets = ", ".join(f"{k}=?" for k in fields)
-    db.execute(f"UPDATE contacts SET {sets} WHERE id=?", (*fields.values(), contact_id))
+    db.execute(f"UPDATE contacts SET {sets} WHERE id=? AND owner_id=current_owner()", (*fields.values(), contact_id))
     if fields.get("do_not_contact"):
         stop_pending(db, contact_id, "do not contact")
     return get_contact(db, contact_id)
@@ -226,14 +219,14 @@ def update_contact(db: Database, contact_id: int, data: dict) -> dict:
 
 def delete_contact(db: Database, contact_id: int) -> None:
     get_contact(db, contact_id)
-    db.execute("DELETE FROM contacts WHERE id=?", (contact_id,))
+    db.execute("DELETE FROM contacts WHERE id=? AND owner_id=current_owner()", (contact_id,))
 
 
 _STATUS_SQL = ("CASE WHEN c.do_not_contact=1 THEN 'do_not_contact' "
-               "WHEN EXISTS (SELECT 1 FROM outreach o WHERE o.contact_id=c.id AND o.status='replied') THEN 'replied' "
-               "WHEN EXISTS (SELECT 1 FROM outreach o WHERE o.contact_id=c.id AND o.status='bounced') THEN 'bounced' "
-               "WHEN EXISTS (SELECT 1 FROM outreach o WHERE o.contact_id=c.id AND o.status='sent') THEN 'contacted' "
-               "WHEN EXISTS (SELECT 1 FROM outreach o WHERE o.contact_id=c.id AND o.status IN ('draft','awaiting_approval')) "
+               "WHEN EXISTS (SELECT 1 FROM outreach o WHERE o.owner_id=c.owner_id AND o.contact_id=c.id AND o.status='replied') THEN 'replied' "
+               "WHEN EXISTS (SELECT 1 FROM outreach o WHERE o.owner_id=c.owner_id AND o.contact_id=c.id AND o.status='bounced') THEN 'bounced' "
+               "WHEN EXISTS (SELECT 1 FROM outreach o WHERE o.owner_id=c.owner_id AND o.contact_id=c.id AND o.status='sent') THEN 'contacted' "
+               "WHEN EXISTS (SELECT 1 FROM outreach o WHERE o.owner_id=c.owner_id AND o.contact_id=c.id AND o.status IN ('draft','awaiting_approval')) "
                "THEN 'drafting' ELSE 'new' END")
 
 
@@ -243,7 +236,7 @@ def _like(value: str) -> str:
 
 def list_contacts(db: Database, q: str = "", company: str = "", title: str = "", status: str = "",
                   limit: int = 100, offset: int = 0) -> dict:
-    where, args = ["1=1"], []
+    where, args = ["c.owner_id=current_owner()"], []
     if q.strip():
         where.append("(c.name LIKE ? ESCAPE '\\' OR c.email LIKE ? ESCAPE '\\' OR c.company LIKE ? ESCAPE '\\' "
                      "OR c.title LIKE ? ESCAPE '\\' OR c.notes LIKE ? ESCAPE '\\')")
@@ -266,7 +259,7 @@ def list_contacts(db: Database, q: str = "", company: str = "", title: str = "",
 
 
 def company_groups(db: Database) -> list[dict]:
-    rows = db.query(f"SELECT * FROM (SELECT c.*, {_STATUS_SQL} AS status FROM contacts c) ORDER BY lower(name)")
+    rows = db.query(f"SELECT * FROM (SELECT c.*, {_STATUS_SQL} AS status FROM contacts c WHERE c.owner_id=current_owner()) ORDER BY lower(name)")
     groups: dict[str, dict] = {}
     for r in rows:
         key = (r["company"] or r["company_domain"] or "(no company)").strip().lower()
@@ -335,8 +328,8 @@ def import_csv(db: Database, text: str, max_rows: int = 2000) -> dict:
 def suggest_from_jobs(db: Database, min_score: float = 60, limit: int = 30) -> list[dict]:
     """Companies of high-scoring or pipeline jobs, with how many contacts each already has."""
     rows = db.query(
-        "SELECT j.id job_id, j.title, j.company, s.score, a.state FROM jobs j LEFT JOIN job_scores s ON s.job_id=j.id "
-        "LEFT JOIN applications a ON a.job_id=j.id WHERE j.status='open' AND j.company<>'' AND "
+        "SELECT j.id job_id, j.title, j.company, s.score, a.state FROM jobs j LEFT JOIN job_scores s ON s.job_id=j.id AND s.owner_id=current_owner() "
+        "LEFT JOIN applications a ON a.job_id=j.id AND a.owner_id=current_owner() WHERE j.status='open' AND j.company<>'' AND "
         "(s.score>=? OR a.state IN ('SHORTLISTED','DOCS_READY','AWAITING_APPROVAL','APPROVED','SUBMITTING',"
         "'SUBMITTED_UNVERIFIED','SUBMITTED_VERIFIED')) ORDER BY COALESCE(s.score,0) DESC, j.id DESC LIMIT 500", (min_score,))
     seen: dict[str, dict] = {}
@@ -344,7 +337,7 @@ def suggest_from_jobs(db: Database, min_score: float = 60, limit: int = 30) -> l
         key = r["company"].strip().lower()
         if key in seen:
             continue
-        have = db.one("SELECT COUNT(*) n FROM contacts WHERE lower(company)=?", (key,))["n"]
+        have = db.one("SELECT COUNT(*) n FROM contacts WHERE owner_id=current_owner() AND lower(company)=?", (key,))["n"]
         seen[key] = {"company": r["company"], "job_id": r["job_id"], "job_title": r["title"],
                      "score": r["score"], "state": r["state"], "contacts": have}
         if len(seen) >= limit:
@@ -393,7 +386,7 @@ def ensure_templates(db: Database) -> None:
     """Seed the built-in templates once; deleting them later does not bring them back."""
     if _setting(db, "outreach.seeded"):
         return
-    if not db.one("SELECT id FROM sequences LIMIT 1"):
+    if not db.one("SELECT id FROM sequences WHERE owner_id=current_owner() LIMIT 1"):
         for t in TEMPLATES:
             db.execute("INSERT INTO sequences (name, goal, steps, active, created_at) VALUES (?,?,?,1,?)",
                        (t["name"], t["goal"], json.dumps(t["steps"]), now_iso()))
@@ -407,11 +400,11 @@ def _seq(row: dict) -> dict:
 
 def list_sequences(db: Database) -> list[dict]:
     ensure_templates(db)
-    return [_seq(r) for r in db.query("SELECT * FROM sequences ORDER BY id")]
+    return [_seq(r) for r in db.query("SELECT * FROM sequences WHERE owner_id=current_owner() ORDER BY id")]
 
 
 def get_sequence(db: Database, sequence_id: int) -> dict:
-    row = db.one("SELECT * FROM sequences WHERE id=?", (sequence_id,))
+    row = db.one("SELECT * FROM sequences WHERE id=? AND owner_id=current_owner()", (sequence_id,))
     if not row:
         raise LookupError("sequence not found")
     return _seq(row)
@@ -428,14 +421,14 @@ def save_sequence(db: Database, data: dict, sequence_id: int | None = None) -> d
                                  (name, goal, json.dumps(steps), active, now_iso()))
     else:
         get_sequence(db, sequence_id)
-        db.execute("UPDATE sequences SET name=?, goal=?, steps=?, active=? WHERE id=?",
+        db.execute("UPDATE sequences SET name=?, goal=?, steps=?, active=? WHERE id=? AND owner_id=current_owner()",
                    (name, goal, json.dumps(steps), active, sequence_id))
     return get_sequence(db, sequence_id)
 
 
 def delete_sequence(db: Database, sequence_id: int) -> None:
     get_sequence(db, sequence_id)
-    db.execute("DELETE FROM sequences WHERE id=?", (sequence_id,))
+    db.execute("DELETE FROM sequences WHERE id=? AND owner_id=current_owner()", (sequence_id,))
 
 
 # ---------- pipeline tie-in ----------
@@ -444,7 +437,7 @@ def record_pipeline_event(db: Database, job_id: int | None, actor: str, note: st
     """Add an application_events row (same from/to state) when the job already has an application; never moves state."""
     if not job_id:
         return
-    app = db.one("SELECT id, state FROM applications WHERE job_id=?", (job_id,))
+    app = db.one("SELECT id, state FROM applications WHERE job_id=? AND owner_id=current_owner()", (job_id,))
     if app:
         db.execute("INSERT INTO application_events (application_id, at, actor, from_state, to_state, note) VALUES (?,?,?,?,?,?)",
                    (app["id"], now_iso(), actor, app["state"], app["state"], note[:300]))
@@ -506,7 +499,7 @@ def _draft(db: Database, vault, contact: dict, sequence: dict, step_index: int, 
 
 
 def _active_chain(db: Database, contact_id: int) -> bool:
-    return bool(db.one("SELECT id FROM outreach WHERE contact_id=? AND (status IN ('draft','awaiting_approval') OR "
+    return bool(db.one("SELECT id FROM outreach WHERE owner_id=current_owner() AND contact_id=? AND (status IN ('draft','awaiting_approval') OR "
                        "(status='sent' AND due_at IS NOT NULL)) LIMIT 1", (contact_id,)))
 
 
@@ -551,7 +544,7 @@ def update_draft(db: Database, oid: int, subject: str | None, body: str | None) 
     body = row["body"] if body is None else _text(body, 20000)
     if not body:
         raise ValueError("the message body cannot be empty")
-    db.execute("UPDATE outreach SET subject=?, body=?, status='awaiting_approval', updated_at=? WHERE id=?",
+    db.execute("UPDATE outreach SET subject=?, body=?, status='awaiting_approval', updated_at=? WHERE id=? AND owner_id=current_owner()",
                (subject, body, now_iso(), oid))
     return _row(db, oid)
 
@@ -559,9 +552,9 @@ def update_draft(db: Database, oid: int, subject: str | None, body: str | None) 
 def stop_pending(db: Database, contact_id: int, reason: str = "") -> int:
     """Stop the contact's unsent drafts and clear scheduled follow-ups."""
     with db.tx() as conn:
-        n = conn.execute("UPDATE outreach SET status='stopped', updated_at=? WHERE contact_id=? AND status IN "
+        n = conn.execute("UPDATE outreach SET status='stopped', updated_at=? WHERE contact_id=? AND owner_id=current_owner() AND status IN "
                          "('draft','awaiting_approval')", (now_iso(), contact_id)).rowcount
-        conn.execute("UPDATE outreach SET due_at=NULL WHERE contact_id=? AND status='sent' AND due_at IS NOT NULL",
+        conn.execute("UPDATE outreach SET due_at=NULL WHERE contact_id=? AND owner_id=current_owner() AND status='sent' AND due_at IS NOT NULL",
                      (contact_id,))
     return n
 
@@ -569,7 +562,7 @@ def stop_pending(db: Database, contact_id: int, reason: str = "") -> int:
 def stop_outreach(db: Database, oid: int) -> dict:
     row = _row(db, oid)
     if row["status"] in ACTIVE_STATUSES:
-        db.execute("UPDATE outreach SET status='stopped', due_at=NULL, updated_at=? WHERE id=?", (now_iso(), oid))
+        db.execute("UPDATE outreach SET status='stopped', due_at=NULL, updated_at=? WHERE id=? AND owner_id=current_owner()", (now_iso(), oid))
     stop_pending(db, row["contact_id"])
     return _row(db, oid)
 
@@ -597,6 +590,8 @@ def check_sendable(contact: dict, accept_unverified: bool = False) -> str:
 
 def send_outreach(db: Database, mail, user_id: int, oid: int, actor: str, accept_unverified: bool = False) -> dict:
     """Send one approved step through the user's mailbox. Callers must have obtained explicit confirmation."""
+    if user_id != tenancy.owner():
+        raise OutreachBlocked("outreach can only be sent through your own mailbox")
     with _send_lock:
         row = _row(db, oid)
         if row["status"] != "awaiting_approval":
@@ -610,18 +605,18 @@ def send_outreach(db: Database, mail, user_id: int, oid: int, actor: str, accept
         cap = daily_cap(db)
         if sent_last_24h(db) >= cap:
             raise OutreachBlocked(f"daily send cap reached ({cap}); raise it in settings or wait")
-        prev = db.one("SELECT thread_id FROM outreach WHERE contact_id=? AND sequence_id IS ? AND status='sent' AND "
+        prev = db.one("SELECT thread_id FROM outreach WHERE owner_id=current_owner() AND contact_id=? AND sequence_id IS ? AND status='sent' AND "
                       "thread_id<>'' AND step_index<? ORDER BY step_index DESC LIMIT 1",
                       (row["contact_id"], row["sequence_id"], row["step_index"]))
         result = mail.send(row["provider"], user_id, to=[to], subject=row["subject"], body=row["body"],
                            reply_to_id=prev["thread_id"] if prev else None)
         sent_at = now_iso()
         due_at = None
-        seq = db.one("SELECT steps FROM sequences WHERE id=?", (row["sequence_id"],)) if row["sequence_id"] else None
+        seq = db.one("SELECT steps FROM sequences WHERE id=? AND owner_id=current_owner()", (row["sequence_id"],)) if row["sequence_id"] else None
         steps = json.loads(seq["steps"]) if seq else []
         if row["step_index"] + 1 < len(steps):
             due_at = _iso_after(steps[row["step_index"] + 1]["delay_days"])
-        db.execute("UPDATE outreach SET status='sent', sent_at=?, due_at=?, thread_id=?, updated_at=? WHERE id=?",
+        db.execute("UPDATE outreach SET status='sent', sent_at=?, due_at=?, thread_id=?, updated_at=? WHERE id=? AND owner_id=current_owner()",
                    (sent_at, due_at, str((result or {}).get("id") or ""), sent_at, oid))
         _put_setting(db, "outreach.mail_user", user_id, actor)
         record_pipeline_event(db, row["job_id"], actor, f"Outreach step {row['step_index'] + 1} sent to {contact['name'] or 'contact'}"
@@ -681,11 +676,11 @@ def _mark_replied(db: Database, contact: dict, row: dict, text: str, actor: str)
     now = now_iso()
     with db.tx() as conn:
         conn.execute("UPDATE outreach SET status='replied', replied_at=?, due_at=NULL, updated_at=? "
-                     "WHERE contact_id=? AND status='sent'", (now, now, contact["id"]))
+                     "WHERE contact_id=? AND owner_id=current_owner() AND status='sent'", (now, now, contact["id"]))
         conn.execute("UPDATE outreach SET status='stopped', updated_at=? WHERE contact_id=? AND status IN "
                      "('draft','awaiting_approval')", (now, contact["id"]))
         if _mentions(text, OPT_OUT_WORDS):
-            conn.execute("UPDATE contacts SET do_not_contact=1, updated_at=? WHERE id=?", (now, contact["id"]))
+            conn.execute("UPDATE contacts SET do_not_contact=1, updated_at=? WHERE id=? AND owner_id=current_owner()", (now, contact["id"]))
     record_pipeline_event(db, row["job_id"], actor, f"{contact['name'] or 'Contact'} at {contact['company'] or 'company'} replied")
 
 
@@ -701,7 +696,7 @@ def _mark_bounced(db: Database, contact: dict) -> None:
 
 def check_replies(db: Database, mail, user_id: int, provider: str | None = None, actor: str = "system") -> dict:
     """Scan the mailbox for replies/bounces to sent steps that are still waiting. Stops sequences that got an answer."""
-    waiting = db.query("SELECT * FROM outreach WHERE status='sent' AND replied_at IS NULL AND sent_at>=? "
+    waiting = db.query("SELECT * FROM outreach WHERE owner_id=current_owner() AND status='sent' AND replied_at IS NULL AND sent_at>=? "
                        "ORDER BY sent_at", ((datetime.now(timezone.utc) - timedelta(days=90)).strftime("%Y-%m-%dT%H:%M:%SZ"),))
     result = {"checked": 0, "replied": [], "bounced": [], "auto_replies": 0, "errors": []}
     by_contact: dict[int, dict] = {}
@@ -711,12 +706,12 @@ def check_replies(db: Database, mail, user_id: int, provider: str | None = None,
         by_contact[r["contact_id"]] = r if r["contact_id"] not in by_contact else by_contact[r["contact_id"]]
     bounce_cache: dict[str, list[dict]] = {}
     for cid, row in by_contact.items():
-        contact = db.one("SELECT * FROM contacts WHERE id=?", (cid,))
+        contact = db.one("SELECT * FROM contacts WHERE id=? AND owner_id=current_owner()", (cid,))
         if not contact or not contact["email"]:
             continue
         result["checked"] += 1
         try:
-            first = db.one("SELECT MIN(sent_at) s FROM outreach WHERE contact_id=? AND status='sent'", (cid,))["s"]
+            first = db.one("SELECT MIN(sent_at) s FROM outreach WHERE owner_id=current_owner() AND contact_id=? AND status='sent'", (cid,))["s"]
             msgs = _find_replies(mail, row["provider"], user_id, contact, first or row["sent_at"])
             if row["provider"] not in bounce_cache:
                 bounce_cache[row["provider"]] = mail.messages(
@@ -753,17 +748,17 @@ def check_replies(db: Database, mail, user_id: int, provider: str | None = None,
 
 
 def followups_due(db: Database) -> int:
-    return db.one("SELECT COUNT(*) n FROM outreach WHERE status='sent' AND replied_at IS NULL AND due_at IS NOT NULL "
+    return db.one("SELECT COUNT(*) n FROM outreach WHERE owner_id=current_owner() AND status='sent' AND replied_at IS NULL AND due_at IS NOT NULL "
                   "AND due_at<=?", (now_iso(),))["n"]
 
 
 def draft_due_followups(db: Database, vault, limit: int = 10) -> dict:
     """For each sent step whose follow-up is due, draft the next step as awaiting_approval (never sent)."""
     drafted, errors = [], []
-    due = db.query("SELECT * FROM outreach WHERE status='sent' AND replied_at IS NULL AND due_at IS NOT NULL AND due_at<=? "
+    due = db.query("SELECT * FROM outreach WHERE owner_id=current_owner() AND status='sent' AND replied_at IS NULL AND due_at IS NOT NULL AND due_at<=? "
                    "ORDER BY due_at LIMIT ?", (now_iso(), limit))
     for row in due:
-        contact = db.one("SELECT * FROM contacts WHERE id=?", (row["contact_id"],))
+        contact = db.one("SELECT * FROM contacts WHERE id=? AND owner_id=current_owner()", (row["contact_id"],))
         if not contact or contact["do_not_contact"]:
             db.execute("UPDATE outreach SET due_at=NULL WHERE id=?", (row["id"],))
             continue
@@ -771,12 +766,12 @@ def draft_due_followups(db: Database, vault, limit: int = 10) -> dict:
             seq = get_sequence(db, row["sequence_id"]) if row["sequence_id"] else None
             nxt = row["step_index"] + 1
             if not seq or nxt >= len(seq["steps"]) or db.one(
-                    "SELECT id FROM outreach WHERE contact_id=? AND sequence_id IS ? AND step_index=? AND status!='stopped'",
+                    "SELECT id FROM outreach WHERE owner_id=current_owner() AND contact_id=? AND sequence_id IS ? AND step_index=? AND status!='stopped'",
                     (row["contact_id"], row["sequence_id"], nxt)):
                 db.execute("UPDATE outreach SET due_at=NULL WHERE id=?", (row["id"],))
                 continue
             job = db.one("SELECT * FROM jobs WHERE id=?", (row["job_id"],)) if row["job_id"] else None
-            previous = db.query("SELECT * FROM outreach WHERE contact_id=? AND sequence_id IS ? AND status='sent' "
+            previous = db.query("SELECT * FROM outreach WHERE owner_id=current_owner() AND contact_id=? AND sequence_id IS ? AND status='sent' "
                                 "ORDER BY step_index DESC", (row["contact_id"], row["sequence_id"]))
             draft = _draft(db, vault, contact, seq, nxt, job, "", previous)
             oid = _insert_row(db, row["contact_id"], row["sequence_id"], row["job_id"], row["provider"], nxt, draft)
@@ -792,7 +787,22 @@ def check_followups(db: Database, payload: dict) -> dict:
     mail, vault = _ctx.get("mail"), _ctx.get("vault")
     if mail is None or vault is None:
         raise RuntimeError("outreach is not configured (mail service unavailable)")
-    user_id = payload.get("user_id") or _setting(db, "outreach.mail_user")
+    if tenancy.owner_or_none() is None:  # scheduled run: every user's follow-ups, each under their own identity
+        results = {}
+        for uid in tenancy.user_ids(db):
+            with tenancy.as_owner(uid):
+                try:
+                    results[str(uid)] = _check_followups_for_owner(db, vault, mail, payload)
+                except Exception as exc:  # one user's mailbox must not stop the others
+                    results[str(uid)] = {"error": str(exc)[:200]}
+        return {"users": results}
+    return _check_followups_for_owner(db, vault, mail, payload)
+
+
+def _check_followups_for_owner(db: Database, vault, mail, payload: dict) -> dict:
+    user_id = _setting(db, "outreach.mail_user")
+    if payload.get("user_id") and int(payload["user_id"]) == tenancy.owner():
+        user_id = int(payload["user_id"])
     if not user_id:
         return {"skipped": "no mailbox user has sent outreach yet"}
     replies = check_replies(db, mail, int(user_id), payload.get("provider"), actor="worker")
@@ -808,7 +818,7 @@ def ensure_schedule(db: Database, minutes: int = 120) -> None:
 
 
 def stats(db: Database) -> dict:
-    counts = {r["status"]: r["n"] for r in db.query("SELECT status, COUNT(*) n FROM outreach GROUP BY status")}
+    counts = {r["status"]: r["n"] for r in db.query("SELECT status, COUNT(*) n FROM outreach WHERE owner_id=current_owner() GROUP BY status")}
     cap = daily_cap(db)
     used = sent_last_24h(db)
     return {"counts": counts, "awaiting_approval": counts.get("awaiting_approval", 0), "followups_due": followups_due(db),
@@ -818,7 +828,7 @@ def stats(db: Database) -> dict:
 
 def list_outreach(db: Database, status: str = "", contact_id: int | None = None, job_id: int | None = None,
                   limit: int = 200) -> list[dict]:
-    where, args = ["1=1"], []
+    where, args = ["o.owner_id=current_owner()"], []
     if status:
         where.append("o.status=?")
         args.append(status)
@@ -859,13 +869,13 @@ def run_agent(db: Database, vault, job_id: int, provider: str, sequence_id: int 
     max_contacts = max(1, min(int(max_contacts or 3), 5))
     ensure_templates(db)
     if sequence_id is None:
-        seq_row = db.one("SELECT id FROM sequences WHERE active=1 ORDER BY CASE WHEN name='Recruiter intro' THEN 0 ELSE 1 END, id LIMIT 1")
+        seq_row = db.one("SELECT id FROM sequences WHERE owner_id=current_owner() AND active=1 ORDER BY CASE WHEN name='Recruiter intro' THEN 0 ELSE 1 END, id LIMIT 1")
         if not seq_row:
             raise ValueError("create an active sequence first")
         sequence_id = seq_row["id"]
     company = (job["company"] or "").strip()
     pool = db.query(
-        "SELECT * FROM contacts WHERE do_not_contact=0 AND lower(company)=lower(?) AND company<>'' ORDER BY "
+        "SELECT * FROM contacts WHERE owner_id=current_owner() AND do_not_contact=0 AND lower(company)=lower(?) AND company<>'' ORDER BY "
         "(job_id=?) DESC, (lower(title) LIKE '%recruit%' OR lower(title) LIKE '%talent%') DESC, id", (company, job_id))
     notes, skipped, drafts = [], [], []
     if not pool:
@@ -902,7 +912,7 @@ def reply_draft(db: Database, vault, mail, user_id: int, oid: int, message_id: s
     row = _row(db, oid)
     contact = get_contact(db, row["contact_id"])
     if not message_id:
-        first = db.one("SELECT MIN(sent_at) s FROM outreach WHERE contact_id=? AND sent_at IS NOT NULL", (contact["id"],))["s"]
+        first = db.one("SELECT MIN(sent_at) s FROM outreach WHERE owner_id=current_owner() AND contact_id=? AND sent_at IS NOT NULL", (contact["id"],))["s"]
         found = [m for m in _find_replies(mail, row["provider"], user_id, contact, first or "") if _classify(m) == "reply"]
         if not found:
             raise LookupError("no reply from this contact found in the inbox")
@@ -915,7 +925,7 @@ def reply_draft(db: Database, vault, mail, user_id: int, oid: int, message_id: s
                 "note": "The reply asks you to stop; the contact is now flagged do-not-contact. No reply drafted."}
     facts = facts_context(db)
     job = db.one("SELECT * FROM jobs WHERE id=?", (row["job_id"],)) if row["job_id"] else None
-    sent = db.query("SELECT * FROM outreach WHERE contact_id=? AND status IN ('sent','replied') ORDER BY step_index",
+    sent = db.query("SELECT * FROM outreach WHERE owner_id=current_owner() AND contact_id=? AND status IN ('sent','replied') ORDER BY step_index",
                     (contact["id"],))
     previous = "\n---\n".join(f"{_one_line(p['subject'], 200)}\n{_text(p['body'], 1500)}" for p in sent)
     system = ("You draft a reply on behalf of a job seeker named " + _profile_name(db) + " to a recruiter's or hiring "

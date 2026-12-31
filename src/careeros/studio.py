@@ -123,7 +123,7 @@ def set_plan(db: Database, username: str, plan: str, actor: str) -> dict:
 
 # ---------- composing a resume from verified facts ----------
 def _verified(db: Database) -> list[dict]:
-    return db.query("SELECT * FROM candidate_facts WHERE status='verified' ORDER BY id")
+    return db.query("SELECT * FROM candidate_facts WHERE owner_id=current_owner() AND status='verified' ORDER BY id")
 
 
 def _lines(body: str) -> list[str]:
@@ -321,7 +321,7 @@ def build_suggestions(db: Database, job: dict | None, content: dict, report: dic
                 f"Adds this verified line from “{rr.split_header(f['subject'])[0]}”: {line}",
                 {"op": "add_bullet", "fact_id": f["id"], "text": line}, term=term)
         else:
-            pending = db.one("SELECT id FROM candidate_facts WHERE kind='skill' AND status='proposed' AND lower(subject)=?", (term.lower(),))
+            pending = db.one("SELECT id FROM candidate_facts WHERE owner_id=current_owner() AND kind='skill' AND status='proposed' AND lower(subject)=?", (term.lower(),))
             add("gap", _sid("gap", term), f"{m['display']} is not in your verified facts",
                 ("You proposed this skill already. Verify it in Profile & facts if it is true, then rebuild."
                  if pending else "We won't add skills you haven't confirmed. If you really have it, add it as a fact to verify."),
@@ -478,14 +478,17 @@ def _job(db: Database, job_id: int | None) -> dict | None:
 
 
 def _build_row(db: Database, build_id: int) -> dict:
-    row = db.one("SELECT * FROM studio_builds WHERE id=?", (build_id,))
+    row = db.one("SELECT * FROM studio_builds WHERE id=? AND owner_id=current_owner()", (build_id,))
     if not row:
         raise StudioError(404, "resume build not found")
     return row
 
 
 def _content(db: Database, resume_id: int) -> dict:
-    return json.loads(db.one("SELECT content FROM resume_versions WHERE id=?", (resume_id,))["content"])
+    row = db.one("SELECT content FROM resume_versions WHERE id=? AND owner_id=current_owner()", (resume_id,))
+    if not row:
+        raise StudioError(404, "resume not found")
+    return json.loads(row["content"])
 
 
 def _title(job: dict | None) -> str:
@@ -521,7 +524,8 @@ def save_version(db: Database, build: dict, content: dict, tid: str, note: str, 
     version = build["version"] + 1
     now = now_iso()
     with db.tx() as conn:
-        conn.execute("UPDATE studio_builds SET resume_id=?, template=?, score=?, report=?, version=?, updated_at=? WHERE id=?",
+        conn.execute("UPDATE studio_builds SET resume_id=?, template=?, score=?, report=?, version=?, updated_at=? "
+                     "WHERE owner_id=current_owner() AND id=?",
                      (rid, tid, report["score"], json.dumps(report), version, now, build["id"]))
         conn.execute("INSERT INTO studio_versions (build_id, version, resume_id, template, score, note, created_by, created_at) "
                      "VALUES (?,?,?,?,?,?,?,?)", (build["id"], version, rid, tid, report["score"], note[:300], actor, now))
@@ -570,7 +574,7 @@ def build(db: Database, session: dict, job_id: int | None, tid: str, ai_polish: 
         from . import ai
         if not ai.ai_enabled(db):
             raise StudioError(400, "AI polish needs an AI provider. Add one in AI & APIs, or build without polish.")
-    if not db.one("SELECT 1 x FROM candidate_facts WHERE status='verified'"):
+    if not db.one("SELECT 1 x FROM candidate_facts WHERE owner_id=current_owner() AND status='verified'"):
         raise StudioError(400, "Verify some facts first (Profile & facts) — the studio only uses verified facts.")
     job = _job(db, job_id)
     if job_id and not job:
@@ -591,8 +595,8 @@ def bulk(db: Database, session: dict, tid: str, count: int) -> dict:
         require(db, session, "bulk")
     check_template(db, session, tid)
     count = max(1, min(int(count), plan["bulk"]))
-    jobs = db.query("SELECT j.* FROM jobs j JOIN job_scores s ON s.job_id=j.id WHERE j.status='open' AND "
-                    "j.id NOT IN (SELECT job_id FROM studio_builds WHERE job_id IS NOT NULL) ORDER BY s.score DESC LIMIT ?", (count,))
+    jobs = db.query("SELECT j.* FROM jobs j     JOIN job_scores s ON s.job_id=j.id AND s.owner_id=current_owner() WHERE j.status='open' AND "
+                        "j.id NOT IN (SELECT job_id FROM studio_builds WHERE owner_id=current_owner() AND job_id IS NOT NULL) ORDER BY s.score DESC LIMIT ?", (count,))
     built, stopped = [], ""
     for job in jobs:
         try:
@@ -607,12 +611,19 @@ def bulk(db: Database, session: dict, tid: str, count: int) -> dict:
 
 
 def _versions(db: Database, build_id: int) -> list[dict]:
-    return db.query("SELECT version, resume_id, template, score, note, created_by, created_at FROM studio_versions "
-                    "WHERE build_id=? ORDER BY version", (build_id,))
+    return db.query("SELECT v.version, v.resume_id, v.template, v.score, v.note, v.created_by, v.created_at FROM studio_versions v "
+                    "JOIN studio_builds b ON b.id=v.build_id AND b.owner_id=current_owner() "
+                    "WHERE v.build_id=? ORDER BY v.version", (build_id,))
 
 
-def person_name(layout: dict, session: dict) -> str:
-    return layout.get("name") or session["username"]
+def _version(db: Database, build_id: int, version: int) -> dict | None:
+    return db.one("SELECT v.* FROM studio_versions v JOIN studio_builds b ON b.id=v.build_id AND b.owner_id=current_owner() "
+                  "WHERE v.build_id=? AND v.version=?", (build_id, version))
+
+
+def person_name(db: Database, layout: dict, session: dict) -> str:
+    from . import tenancy
+    return layout.get("name") or str(tenancy.get_setting(db, "profile.name", "") or "") or session["username"]
 
 
 def detail(db: Database, build_id: int, session: dict) -> dict:
@@ -626,7 +637,7 @@ def detail(db: Database, build_id: int, session: dict) -> dict:
         "version": b["version"], "score": b["score"], "band": ats.band(b["score"]), "created_at": b["created_at"],
         "updated_at": b["updated_at"], "content": content, "layout": layout, "report": report,
         "suggestions": build_suggestions(db, job, content, report, b["template"], session),
-        "versions": _versions(db, build_id), "filename": rr.safe_filename(person_name(layout, session), b["company"]),
+        "versions": _versions(db, build_id), "filename": rr.safe_filename(person_name(db, layout, session), b["company"]),
         "job": {"id": job["id"], "title": job["title"], "company": job["company"], "url": job["url"], "location": job["location"]} if job else None,
         "plan": plan_info(db, session),
     }
@@ -635,7 +646,7 @@ def detail(db: Database, build_id: int, session: dict) -> dict:
 def list_builds(db: Database, q: str = "") -> list[dict]:
     like = f"%{q.strip()}%"
     rows = db.query("SELECT id, job_id, title, company, template, score, version, created_at, updated_at FROM studio_builds "
-                    "WHERE title LIKE ? OR company LIKE ? ORDER BY updated_at DESC LIMIT 300", (like, like))
+                    "WHERE owner_id=current_owner() AND (title LIKE ? OR company LIKE ?) ORDER BY updated_at DESC LIMIT 300", (like, like))
     for r in rows:
         r["band"] = ats.band(r["score"])
         r["history"] = [v["score"] for v in db.query("SELECT score FROM studio_versions WHERE build_id=? ORDER BY version", (r["id"],))]
@@ -728,13 +739,13 @@ def confirm_skills(db: Database, session: dict, terms: list[str], job_id: int | 
         subject = re.sub(r"\s+", " ", str(raw or "")).strip()[:80]
         if len(subject) < 2:
             continue
-        existing = db.one("SELECT id, status FROM candidate_facts WHERE kind='skill' AND lower(subject)=?", (subject.lower(),))
+        existing = db.one("SELECT id, status FROM candidate_facts WHERE owner_id=current_owner() AND kind='skill' AND lower(subject)=?", (subject.lower(),))
         quote = (f"Confirmed by {actor} in Resume Studio: \"I have this skill\""
                  + (f" (gap in job #{job_id})" if job_id else "") + ".")
         with db.tx() as conn:
             if existing:
                 fid = existing["id"]
-                conn.execute("UPDATE candidate_facts SET status='verified', verified_by=?, verified_at=? WHERE id=?", (actor, now, fid))
+                conn.execute("UPDATE candidate_facts SET status='verified', verified_by=?, verified_at=? WHERE id=? AND owner_id=current_owner()", (actor, now, fid))
             else:
                 fid = conn.execute("INSERT INTO candidate_facts (kind, subject, body, level, status, verified_by, verified_at, created_at) "
                                    "VALUES ('skill',?,'','listed','verified',?,?,?)", (subject, actor, now, now)).lastrowid
@@ -754,7 +765,7 @@ def optimise_preview(db: Database, session: dict, build_id: int) -> dict:
     result = _optimise(db, session, job, content, b["template"], report)
     projected = result["report"].get("score") or 0
     gaps = _gaps(result["report"])
-    pending = {r["s"] for r in db.query("SELECT lower(subject) s FROM candidate_facts WHERE kind='skill' AND status IN ('proposed','rejected')")}
+    pending = {r["s"] for r in db.query("SELECT lower(subject) s FROM candidate_facts WHERE owner_id=current_owner() AND kind='skill' AND status IN ('proposed','rejected')")}
     for g in gaps:
         g["proposed"] = g["term"].lower() in pending or g["display"].lower() in pending
     return {"before": b["score"], "projected": projected, "target": TARGET, "target_met": projected >= TARGET,
@@ -851,7 +862,7 @@ def edit(db: Database, session: dict, build_id: int, body: dict) -> dict:
 
 def revert(db: Database, session: dict, build_id: int, version: int) -> dict:
     b = _build_row(db, build_id)
-    v = db.one("SELECT * FROM studio_versions WHERE build_id=? AND version=?", (build_id, version))
+    v = _version(db, build_id, version)
     if not v:
         raise StudioError(404, "version not found")
     consume(db, session, "edits")
@@ -873,7 +884,7 @@ def duplicate(db: Database, session: dict, build_id: int, job_id: int | None) ->
 def delete(db: Database, build_id: int, actor: str) -> None:
     _build_row(db, build_id)
     with db.tx() as conn:
-        conn.execute("DELETE FROM studio_builds WHERE id=?", (build_id,))
+        conn.execute("DELETE FROM studio_builds WHERE id=? AND owner_id=current_owner()", (build_id,))
         db.audit(actor, "studio.delete", "studio_build", build_id, "{}", conn)
 
 
@@ -892,7 +903,7 @@ def compare(db: Database, session: dict, build_id: int, a: int, b_: int) -> dict
     out = {}
     texts = []
     for key, ver in (("a", a), ("b", b_)):
-        v = db.one("SELECT * FROM studio_versions WHERE build_id=? AND version=?", (build_id, ver))
+        v = _version(db, build_id, ver)
         if not v:
             raise StudioError(404, f"version {ver} not found")
         content = _content(db, v["resume_id"])
@@ -908,7 +919,7 @@ def render_file(db: Database, session: dict, build_id: int, fmt: str, tid: str |
     b = _build_row(db, build_id)
     tid = check_template(db, session, tid) if tid else b["template"]
     layout = rr.build_layout(db, _content(db, b["resume_id"]))
-    base = rr.safe_filename(person_name(layout, session), b["company"])
+    base = rr.safe_filename(person_name(db, layout, session), b["company"])
     if fmt == "pdf":
         return rr.render_pdf(layout, tid, title=f"{layout.get('name') or 'Resume'} – {b['company'] or 'Resume'}"), "application/pdf", base + ".pdf"
     if fmt == "docx":
@@ -938,7 +949,7 @@ def cover_pdf(db: Database, session: dict, build_id: int) -> tuple[bytes, str]:
     b = _build_row(db, build_id)
     if not b["job_id"]:
         raise StudioError(400, "A matching cover letter needs a resume built for a specific job.")
-    row = db.one("SELECT content FROM cover_letters WHERE job_id=? AND valid=1 ORDER BY id DESC LIMIT 1", (b["job_id"],))
+    row = db.one("SELECT content FROM cover_letters WHERE owner_id=current_owner() AND job_id=? AND valid=1 ORDER BY id DESC LIMIT 1", (b["job_id"],))
     if row:
         letter = json.loads(row["content"])
     else:
@@ -948,7 +959,7 @@ def cover_pdf(db: Database, session: dict, build_id: int) -> tuple[bytes, str]:
         letter = saved["content"]
     layout = rr.build_layout(db, _content(db, b["resume_id"]))
     data = rr.render_letter_pdf(layout, render_cover_letter(letter), b["template"])
-    return data, rr.safe_filename(person_name(layout, session), b["company"]) + "_Cover_Letter.pdf"
+    return data, rr.safe_filename(person_name(db, layout, session), b["company"]) + "_Cover_Letter.pdf"
 
 
 def recruiter(db: Database, session: dict, build_id: int, tid: str | None) -> dict:
@@ -976,7 +987,7 @@ def propose_fact(db: Database, subject: str, job_id: int | None, actor: str) -> 
     subject = re.sub(r"\s+", " ", subject or "").strip()[:80]
     if len(subject) < 2:
         raise StudioError(400, "skill name is required")
-    existing = db.one("SELECT id, status FROM candidate_facts WHERE kind='skill' AND lower(subject)=?", (subject.lower(),))
+    existing = db.one("SELECT id, status FROM candidate_facts WHERE owner_id=current_owner() AND kind='skill' AND lower(subject)=?", (subject.lower(),))
     if existing:
         return {"id": existing["id"], "status": existing["status"], "created": False}
     now = now_iso()

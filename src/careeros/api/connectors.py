@@ -37,6 +37,17 @@ def _save_setting(db: Database, key: str, value: dict, actor: str) -> None:
                (key, json.dumps(value), now_iso(), actor))
 
 
+def _uid(s: dict) -> int:
+    """The signed-in user's own id for mailbox and connector access; an admin viewing as another user never reaches it."""
+    if s.get("owner_id", s["id"]) != s["id"]:
+        raise HTTPException(403, "not available while viewing another user's workspace")
+    return s["id"]
+
+
+def _viewed(s: dict) -> int:
+    return s.get("owner_id", s["id"])
+
+
 def _client_id(value: object) -> str:
     value = str(value or "").strip()[:300]
     if value and not all(c.isalnum() or c in "-_." for c in value):
@@ -86,14 +97,14 @@ def register_connectors(app: FastAPI, db: Database, vault: Vault, mail: MailServ
                       limit: int = Query(default=25, ge=1, le=50), page: str = Query(default="", max_length=2000),
                       s: dict = Depends(viewer)) -> dict:
         try:
-            return mail.messages(provider, s["id"], folder=folder, query=q, limit=limit, page_token=page or None)
+            return mail.messages(provider, _uid(s), folder=folder, query=q, limit=limit, page_token=page or None)
         except MailError as exc:
             raise fail(exc)
 
     @app.get("/api/mail/{provider}/message")
     def mail_message(provider: str, id: str = Query(min_length=1, max_length=1000), s: dict = Depends(viewer)) -> dict:
         try:
-            return mail.message(provider, s["id"], id)
+            return mail.message(provider, _uid(s), id)
         except MailError as exc:
             raise fail(exc)
 
@@ -102,7 +113,7 @@ def register_connectors(app: FastAPI, db: Database, vault: Vault, mail: MailServ
         args = dict(to=to, subject=str(body.get("subject") or ""), body=str(body.get("body") or ""), cc=cc,
                     reply_to_id=str(body.get("reply_to_id") or "") or None)
         try:
-            out = (mail.create_draft if draft else mail.send)(provider, s["id"], **args)
+            out = (mail.create_draft if draft else mail.send)(provider, _uid(s), **args)
         except MailError as exc:
             raise fail(exc)
         except ValueError as exc:
@@ -130,7 +141,7 @@ def register_connectors(app: FastAPI, db: Database, vault: Vault, mail: MailServ
         done, errors = 0, []
         for mid in ids:
             try:
-                mail.modify(provider, s["id"], str(mid), action)
+                mail.modify(provider, _uid(s), str(mid), action)
                 done += 1
             except MailError as exc:
                 if exc.status_code in (400, 403, 409):
@@ -143,7 +154,7 @@ def register_connectors(app: FastAPI, db: Database, vault: Vault, mail: MailServ
     def mail_ai_reply(provider: str, body: dict, s: dict = Depends(operator)) -> dict:
         from ..assist import mail_reply
         try:
-            message = mail.message(provider, s["id"], str(body.get("id") or ""))
+            message = mail.message(provider, _uid(s), str(body.get("id") or ""))
         except MailError as exc:
             raise fail(exc)
         out = ai(mail_reply, message, str(body.get("instruction") or ""), str(body.get("tone") or "professional"))
@@ -160,7 +171,7 @@ def register_connectors(app: FastAPI, db: Database, vault: Vault, mail: MailServ
     def mail_ai_triage(provider: str, body: dict, s: dict = Depends(operator)) -> dict:
         from ..assist import mail_triage
         try:
-            listing = mail.messages(provider, s["id"], folder=str(body.get("folder") or "inbox"), limit=25)
+            listing = mail.messages(provider, _uid(s), folder=str(body.get("folder") or "inbox"), limit=25)
         except MailError as exc:
             raise fail(exc)
         return ai(mail_triage, listing["messages"])
@@ -168,12 +179,12 @@ def register_connectors(app: FastAPI, db: Database, vault: Vault, mail: MailServ
     # ---------- GitHub ----------
     @app.get("/api/github/status")
     def github_status(s: dict = Depends(viewer)) -> dict:
-        return github.status(s["id"])
+        return github.status(_viewed(s))
 
     @app.post("/api/github/token")
     def github_token(body: dict, s: dict = Depends(operator)) -> dict:
         try:
-            out = github.connect_token(s["id"], str(body.get("token") or ""), s["username"])
+            out = github.connect_token(_uid(s), str(body.get("token") or ""), s["username"])
         except GitHubError as exc:
             raise fail(exc)
         db.audit(s["username"], "github.connect", "github", out.get("login") or "", json.dumps({"kind": "token"}))
@@ -183,14 +194,14 @@ def register_connectors(app: FastAPI, db: Database, vault: Vault, mail: MailServ
     def github_device_start(body: dict | None = None, s: dict = Depends(operator)) -> dict:
         scope = "read:user user repo" if (body or {}).get("private_repos") else "read:user user public_repo"
         try:
-            return github.device_start(s["id"], s["username"], scope=scope)
+            return github.device_start(_uid(s), s["username"], scope=scope)
         except GitHubError as exc:
             raise fail(exc)
 
     @app.post("/api/github/device/poll")
     def github_device_poll(body: dict, s: dict = Depends(operator)) -> dict:
         try:
-            out = github.device_poll(s["id"], str(body.get("handle") or ""))
+            out = github.device_poll(_uid(s), str(body.get("handle") or ""))
         except GitHubError as exc:
             raise fail(exc)
         if out.get("status") == "connected":
@@ -199,16 +210,16 @@ def register_connectors(app: FastAPI, db: Database, vault: Vault, mail: MailServ
 
     @app.delete("/api/github/connection")
     def github_disconnect(s: dict = Depends(operator)) -> dict:
-        github.disconnect(s["id"], s["username"])
+        github.disconnect(_uid(s), s["username"])
         return {"ok": True}
 
     @app.get("/api/github/profile")
     def github_profile(s: dict = Depends(viewer)) -> dict:
         try:
-            return github.profile(s["id"])
+            return github.profile(_uid(s))
         except GitHubAuthError as exc:
             if "rejected the token" in str(exc).casefold():
-                github.mark_needs_reconnect(s["id"], s["username"])
+                github.mark_needs_reconnect(_uid(s), s["username"])
             raise fail(exc)
         except GitHubError as exc:
             raise fail(exc)
@@ -218,7 +229,7 @@ def register_connectors(app: FastAPI, db: Database, vault: Vault, mail: MailServ
         _confirm(body)
         fields = {k: v for k, v in body.items() if k != "confirm"}
         try:
-            out = github.update_profile(s["id"], fields)
+            out = github.update_profile(_uid(s), fields)
         except GitHubError as exc:
             raise fail(exc)
         except ValueError as exc:
@@ -229,7 +240,7 @@ def register_connectors(app: FastAPI, db: Database, vault: Vault, mail: MailServ
     @app.get("/api/github/repos")
     def github_repos(limit: int = Query(default=50, ge=1, le=500), s: dict = Depends(viewer)) -> list:
         try:
-            return github.repos(s["id"], limit)
+            return github.repos(_uid(s), limit)
         except GitHubError as exc:
             raise fail(exc)
 
@@ -242,14 +253,14 @@ def register_connectors(app: FastAPI, db: Database, vault: Vault, mail: MailServ
     @app.get("/api/github/readme")
     def github_readme(repo: str, s: dict = Depends(viewer)) -> dict:
         try:
-            return {"readme": github.readme(s["id"], *_split_repo(repo))}
+            return {"readme": github.readme(_uid(s), *_split_repo(repo))}
         except GitHubError as exc:
             raise fail(exc)
 
     @app.get("/api/github/profile-readme")
     def github_profile_readme(s: dict = Depends(viewer)) -> dict:
         try:
-            return github.profile_readme(s["id"])
+            return github.profile_readme(_uid(s))
         except GitHubError as exc:
             raise fail(exc)
 
@@ -261,17 +272,17 @@ def register_connectors(app: FastAPI, db: Database, vault: Vault, mail: MailServ
         message = str(body.get("message") or "Update README via CareerOS")[:200]
         try:
             if body.get("profile"):
-                info = github.profile_readme(s["id"])
+                info = github.profile_readme(_uid(s))
                 owner, repo = info["owner"], info["repo"]
                 if not info.get("exists"):
-                    github.create_repo(s["id"], repo, "My GitHub profile README", private=False, auto_init=True)
-                    info = github.profile_readme(s["id"])
+                    github.create_repo(_uid(s), repo, "My GitHub profile README", private=False, auto_init=True)
+                    info = github.profile_readme(_uid(s))
                 current = info.get("readme")
             else:
                 owner, repo = _split_repo(body.get("repo"))
-                current = github.readme(s["id"], owner, repo)
+                current = github.readme(_uid(s), owner, repo)
             path = (current or {}).get("path") or "README.md"
-            out = github.put_file(s["id"], owner, repo, path, content, message, sha=(current or {}).get("sha"))
+            out = github.put_file(_uid(s), owner, repo, path, content, message, sha=(current or {}).get("sha"))
         except GitHubError as exc:
             raise fail(exc)
         except ValueError as exc:
@@ -287,10 +298,10 @@ def register_connectors(app: FastAPI, db: Database, vault: Vault, mail: MailServ
         result: dict = {"repo": f"{owner}/{repo}"}
         try:
             if "description" in body or "homepage" in body:
-                result["repo_info"] = github.update_repo(s["id"], owner, repo, description=body.get("description"),
+                result["repo_info"] = github.update_repo(_uid(s), owner, repo, description=body.get("description"),
                                                          homepage=body.get("homepage"))
             if "topics" in body:
-                result["topics"] = github.set_topics(s["id"], owner, repo, list(body.get("topics") or []))
+                result["topics"] = github.set_topics(_uid(s), owner, repo, list(body.get("topics") or []))
         except GitHubError as exc:
             raise fail(exc)
         except ValueError as exc:
@@ -303,9 +314,9 @@ def register_connectors(app: FastAPI, db: Database, vault: Vault, mail: MailServ
     def github_ai_optimize(body: dict, s: dict = Depends(operator)) -> dict:
         from ..assist import github_optimize
         try:
-            profile = github.profile(s["id"])
-            repos = github.repos(s["id"], 50)
-            info = github.profile_readme(s["id"])
+            profile = github.profile(_uid(s))
+            repos = github.repos(_uid(s), 50)
+            info = github.profile_readme(_uid(s))
         except GitHubError as exc:
             raise fail(exc)
         readme = ((info or {}).get("readme") or {}).get("content") or ""
@@ -315,13 +326,13 @@ def register_connectors(app: FastAPI, db: Database, vault: Vault, mail: MailServ
     # ---------- LinkedIn ----------
     @app.get("/api/linkedin/status")
     def linkedin_status(request: Request, s: dict = Depends(viewer)) -> dict:
-        return {**linkedin.status(s["id"]), "redirect_uri": linkedin.redirect_uri,
+        return {**linkedin.status(_viewed(s)), "redirect_uri": linkedin.redirect_uri,
                 "current_host": request.headers.get("host", "")}
 
     @app.post("/api/linkedin/connect")
     def linkedin_connect(s: dict = Depends(operator)) -> dict:
         try:
-            return {"authorization_url": linkedin.begin_authorization(s["id"], s["username"])}
+            return {"authorization_url": linkedin.begin_authorization(_uid(s), s["username"])}
         except LinkedInError as exc:
             raise fail(exc)
 
@@ -341,22 +352,22 @@ def register_connectors(app: FastAPI, db: Database, vault: Vault, mail: MailServ
 
     @app.delete("/api/linkedin/connection")
     def linkedin_disconnect(s: dict = Depends(operator)) -> dict:
-        linkedin.disconnect(s["id"], s["username"])
+        linkedin.disconnect(_uid(s), s["username"])
         return {"ok": True}
 
     @app.post("/api/linkedin/refresh")
     def linkedin_refresh(s: dict = Depends(operator)) -> dict:
         try:
-            linkedin.me(s["id"])
+            linkedin.me(_uid(s))
         except LinkedInError as exc:
             raise fail(exc)
-        return linkedin.status(s["id"])
+        return linkedin.status(_uid(s))
 
     @app.post("/api/linkedin/post")
     def linkedin_publish(body: dict, s: dict = Depends(operator)) -> dict:
         _confirm(body)
         try:
-            out = linkedin.create_post(s["id"], str(body.get("text") or ""), str(body.get("visibility") or "PUBLIC"))
+            out = linkedin.create_post(_uid(s), str(body.get("text") or ""), str(body.get("visibility") or "PUBLIC"))
         except LinkedInError as exc:
             raise fail(exc)
         db.audit(s["username"], "linkedin.post", "linkedin", out.get("id") or "",
@@ -382,10 +393,10 @@ def register_connectors(app: FastAPI, db: Database, vault: Vault, mail: MailServ
         context: dict = {}
         try:
             if platform == "mail":
-                context["messages"] = mail.messages(str(body.get("provider") or ""), s["id"],
+                context["messages"] = mail.messages(str(body.get("provider") or ""), _uid(s),
                                                     folder=str(body.get("folder") or "inbox"), limit=25)["messages"]
             elif platform == "github":
-                context = {"profile": github.profile(s["id"]), "repos": github.repos(s["id"], 50)}
+                context = {"profile": github.profile(_uid(s)), "repos": github.repos(_uid(s), 50)}
         except (MailError, GitHubError) as exc:
             raise fail(exc)
         return ai(plan_actions, platform, str(body.get("instruction") or ""), context)

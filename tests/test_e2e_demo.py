@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 from fastapi.testclient import TestClient
 
-from careeros import enrich
+from careeros import enrich, tenancy
 from careeros.api.app import create_app
 from careeros.config import Config
 from careeros.util import now_iso
@@ -47,11 +47,12 @@ def client(tmp_path, world, llm):
         c.headers["X-CSRF-Token"] = login.json()["csrf"]
         db = c.app.state.db
         now = now_iso()
-        for kind, subject, body in (("experience", "Backend Engineer at Acme Logistics", "Built Python APIs for internal teams"),
-                                    ("skill", "Python", "Production Python")):
-            db.execute("INSERT INTO candidate_facts (kind,subject,body,level,status,created_at) VALUES (?,?,?,?,?,?)",
-                       (kind, subject, body, "production", "verified", now))
-        yield c
+        with tenancy.as_owner(login.json()["user"]["id"]):
+            for kind, subject, body in (("experience", "Backend Engineer at Acme Logistics", "Built Python APIs for internal teams"),
+                                        ("skill", "Python", "Production Python")):
+                db.execute("INSERT INTO candidate_facts (kind,subject,body,level,status,created_at) VALUES (?,?,?,?,?,?)",
+                           (kind, subject, body, "production", "verified", now))
+            yield c
 
 
 def oauth_round_trip(c, start_path, callback_path, code="fake-auth-code"):
@@ -278,7 +279,8 @@ def test_copilot_chat_tool_loop_allowlist_and_no_side_effects(client, world, llm
                "content_hash,first_seen_at,last_seen_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                (1, "test", "acme", "1", "Senior Python API Engineer", "Acme Logistics", "Remote", 1, "https://acme.example/j/1",
                 "https://acme.example/apply/1", "Remote Python and APIs role.", "h1", now, now))
-    db.execute("INSERT INTO job_scores (job_id,score,verdict,breakdown,formula_version,scored_at) VALUES (?,?,?,?,?,?)",
+    db.execute("INSERT INTO job_scores (owner_id,job_id,score,verdict,breakdown,formula_version,scored_at) "
+               "VALUES (current_owner(),?,?,?,?,?,?)",
                (1, 82, "strong", json.dumps({"parts": []}), "2", now))
     out = client.post("/api/copilot/chat", json={"message": "Find me Python jobs"}).json()
     assert out["tools"] == ["search_jobs"] and out["tool_rounds"] == 1

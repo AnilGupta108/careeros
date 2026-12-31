@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta, timezone
@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from careeros import copilot
+from careeros import tenancy
 from careeros.api.app import create_app
 from careeros.config import Config
 from careeros.util import now_iso
@@ -20,8 +21,10 @@ def client(tmp_path):
     cfg = Config(home=tmp_path, host="127.0.0.1", port=0)
     with TestClient(create_app(cfg, start_worker=False), base_url="http://testserver") as c:
         c.post("/api/setup", json={"username": "admin", "password": PW})
-        c.headers["X-CSRF-Token"] = c.post("/api/login", json={"username": "admin", "password": PW}).json()["csrf"]
-        yield c
+        r = c.post("/api/login", json={"username": "admin", "password": PW})
+        c.headers["X-CSRF-Token"] = r.json()["csrf"]
+        with tenancy.as_owner(r.json()["user"]["id"]):
+            yield c
 
 
 def add_job(db, job_id=1, title="Senior Python API Engineer", description="Remote Python and APIs role."):
@@ -30,7 +33,7 @@ def add_job(db, job_id=1, title="Senior Python API Engineer", description="Remot
                "content_hash,first_seen_at,last_seen_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                (job_id, "test", "acme", str(job_id), title, "Acme", "Remote", 1, "https://example.test/job",
                 "https://example.test/apply", description, f"hash-{job_id}", now, now))
-    db.execute("INSERT INTO job_scores (job_id,score,verdict,breakdown,formula_version,scored_at) VALUES (?,?,?,?,?,?)",
+    db.execute("INSERT INTO job_scores (owner_id,job_id,score,verdict,breakdown,formula_version,scored_at) VALUES (current_owner(),?,?,?,?,?,?)",
                (job_id, 82, "strong", json.dumps({"parts": []}), "2", now))
     return job_id
 
@@ -158,3 +161,31 @@ def test_resume_save_route_requires_confirmation_and_validation(client):
     assert saved.status_code == 200
     assert saved.json()["valid"] is True
     assert client.get(f"/api/resumes/{saved.json()['id']}").json()["job_id"] == job_id
+
+
+def test_second_user_cannot_see_chat_scores_or_mail_state(client, monkeypatch):
+    db = client.app.state.db
+    job_id = add_job(db)
+    monkeypatch.setattr(copilot, "complete_json", lambda *a, **k: ({"reply": "Private note.", "tool_calls": []}, MODEL))
+    assert client.post("/api/copilot/chat", json={"message": "hello", "thread": "t"}).status_code == 200
+    admin_id = tenancy.owner()
+    client.app.state.mail.vault.put(f"mail:gmail:{admin_id}", "gmail", json.dumps(
+        {"access_token": "a", "refresh_token": "r", "scope": "x", "expires_at": 9e12}), "t")
+    assert client.post("/api/users", json={"username": "second", "password": "another long passphrase",
+                                            "role": "operator"}).status_code == 200
+    with TestClient(client.app, base_url="http://testserver") as other:
+        login = other.post("/api/login", json={"username": "second", "password": "another long passphrase"})
+        other.headers["X-CSRF-Token"] = login.json()["csrf"]
+        assert other.get("/api/copilot/history?thread=t").json()["messages"] == []
+        assert other.delete("/api/copilot/history?thread=t&confirm=true").json()["deleted"] == 0
+        found = copilot.search_jobs  # tool output is scoped by the signed-in user's own scores
+        with tenancy.as_owner(login.json()["user"]["id"]):
+            assert found(db, {"q": "Python"})["jobs"][0]["score"] is None
+            assert copilot.pipeline_summary(db)["matched_jobs"] == 0
+        gmail = next(r for r in other.get("/api/mail/status").json() if r["provider"] == "gmail")
+        assert not gmail.get("connected")
+        assert other.delete("/api/mail/gmail/connection").status_code == 200
+    assert len(client.get("/api/copilot/history?thread=t").json()["messages"]) == 2
+    mine = next(r for r in client.get("/api/mail/status").json() if r["provider"] == "gmail")
+    assert mine.get("connected")
+    assert job_id == 1

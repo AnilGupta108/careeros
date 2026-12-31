@@ -2,6 +2,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from careeros import outreach
+from careeros import tenancy
 from careeros.api.app import create_app
 from careeros.config import Config
 from careeros.db import Database
@@ -28,7 +29,10 @@ class FakeMail:
 
 @pytest.fixture()
 def db(tmp_path):
-    return Database(tmp_path / "t.db")
+    d = Database(tmp_path / "t.db")
+    uid = d.execute("INSERT INTO users (username, password_hash, role, created_at) VALUES ('owner','x','admin','x')")
+    with tenancy.as_owner(uid):
+        yield d
 
 
 @pytest.fixture(autouse=True)
@@ -45,8 +49,10 @@ def client(tmp_path):
     cfg = Config(home=tmp_path, host="127.0.0.1", port=0)
     with TestClient(create_app(cfg, start_worker=False), base_url="http://testserver") as c:
         c.post("/api/setup", json={"username": "admin", "password": PW})
-        c.headers["X-CSRF-Token"] = c.post("/api/login", json={"username": "admin", "password": PW}).json()["csrf"]
-        yield c
+        r = c.post("/api/login", json={"username": "admin", "password": PW})
+        c.headers["X-CSRF-Token"] = r.json()["csrf"]
+        with tenancy.as_owner(r.json()["user"]["id"]):
+            yield c
 
 
 def queued(db, email="rita@acme.test", **extra):
@@ -147,7 +153,7 @@ def test_reply_draft_and_pipeline_event(db):
     mail = FakeMail()
     job = db.execute("INSERT INTO jobs (provider, tenant, external_id, title, company, content_hash, first_seen_at, last_seen_at) "
                      "VALUES ('x','x','1','Dev','Acme','h','t','t')")
-    db.execute("INSERT INTO applications (job_id, state, created_at, updated_at) VALUES (?, 'SHORTLISTED', 't', 't')", (job,))
+    db.execute("INSERT INTO applications (owner_id, job_id, state, created_at, updated_at) VALUES (current_owner(), ?, 'SHORTLISTED', 't', 't')", (job,))
     contact = outreach.create_contact(db, {"name": "Rita", "email": "rita@acme.test", "company": "Acme"})
     item = outreach.start_sequence(db, None, contact["id"], outreach.list_sequences(db)[0]["id"], job, "gmail")
     outreach.send_outreach(db, mail, 1, item["id"], "t")
@@ -164,3 +170,62 @@ def test_csv_import_dedupes_and_placeholder_blocks_send(db):
     outreach.update_draft(db, item["id"], None, "Hi [your availability]")
     with pytest.raises(outreach.OutreachBlocked, match="placeholders"):
         outreach.send_outreach(db, FakeMail(), 1, item["id"], "t")
+
+
+def _second_user(db):
+    return db.execute("INSERT INTO users (username, password_hash, role, created_at) VALUES ('other','x','operator','x')")
+
+
+def test_two_users_do_not_share_contacts_sequences_or_outreach(db):
+    mine = tenancy.owner()
+    contact, seq, item = queued(db)
+    outreach.set_daily_cap(db, 3, "t")
+    other = _second_user(db)
+    with tenancy.as_owner(other):
+        assert outreach.list_contacts(db)["total"] == 0
+        assert outreach.list_outreach(db) == []
+        assert outreach.stats(db)["counts"] == {} and outreach.daily_cap(db) == outreach.DEFAULT_DAILY_CAP
+        with pytest.raises(LookupError):
+            outreach.get_contact(db, contact["id"])
+        with pytest.raises(LookupError):
+            outreach.get_sequence(db, seq["id"])
+        with pytest.raises(LookupError):
+            outreach.stop_outreach(db, item["id"])
+        with pytest.raises(LookupError):
+            outreach.delete_contact(db, contact["id"])
+        # the same address can exist for another user, and templates are seeded for them separately
+        assert outreach.create_contact(db, {"name": "Rita", "email": "rita@acme.test"})["id"] != contact["id"]
+        assert len(outreach.list_sequences(db)) == len(outreach.TEMPLATES)
+    assert db.one("SELECT status FROM outreach WHERE id=?", (item["id"],))["status"] == "awaiting_approval"
+    assert outreach.get_contact(db, contact["id"])["owner_id"] == mine
+
+
+def test_send_refuses_another_users_mailbox_and_item(db):
+    contact, seq, item = queued(db)
+    other = _second_user(db)
+    mail = FakeMail()
+    with tenancy.as_owner(other):
+        with pytest.raises(outreach.OutreachBlocked):
+            outreach.send_outreach(db, mail, tenancy.owner() + 100, item["id"], "x")
+        with pytest.raises(LookupError):
+            outreach.send_outreach(db, mail, other, item["id"], "x")
+    assert mail.sent == []
+
+
+def test_scheduled_followup_check_runs_per_user(db):
+    contact, seq, item = queued(db)
+    mine = tenancy.owner()
+    outreach.send_outreach(db, FakeMail(), mine, item["id"], "me")
+    other = _second_user(db)
+    seen = []
+
+    class Spy(FakeMail):
+        def messages(self, provider, user_id, **kw):
+            seen.append((user_id, tenancy.owner_or_none()))
+            return {"messages": [], "next": None}
+
+    outreach.configure(Spy(), object())
+    with tenancy.as_owner(None):
+        out = outreach.check_followups(db, {})
+    assert set(out["users"]) == {str(mine), str(other)}
+    assert seen and all(uid == owner for uid, owner in seen) and {u for u, _ in seen} == {mine}

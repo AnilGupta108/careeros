@@ -6,6 +6,7 @@ import re
 from .db import Database
 from .matching import ALIASES, SKILL_VOCAB, canon, display, mentions
 from .util import now_iso, sha256_text
+from . import tenancy
 
 VALIDATOR_VERSION = "1"
 NUM_RE = re.compile(r"\d[\d,]*(?:\.\d+)?%?")
@@ -21,7 +22,7 @@ def validate_resume(db: Database, content: dict) -> dict:
     Structure: {"headline": str, "headline_fact_ids": [fact_id], "summary": {"text", "fact_ids"}, "skills": [fact_id],
                 "sections": [{"title", "bullets": [{"text", "fact_ids": []}]}]}
     """
-    facts = {f["id"]: f for f in db.query("SELECT * FROM candidate_facts")}
+    facts = {f["id"]: f for f in db.query("SELECT * FROM candidate_facts WHERE owner_id=current_owner()")}
     vocab = {canon(f["subject"]) for f in facts.values() if f["kind"] == "skill"} | set(ALIASES) | set(SKILL_VOCAB)
     problems: list[dict] = []
 
@@ -79,7 +80,7 @@ def validate_resume(db: Database, content: dict) -> dict:
 
 
 def render_text(db: Database, content: dict) -> str:
-    facts = {f["id"]: f for f in db.query("SELECT id, subject FROM candidate_facts")}
+    facts = {f["id"]: f for f in db.query("SELECT id, subject FROM candidate_facts WHERE owner_id=current_owner()")}
     lines = [content.get("headline", "")]
     if (content.get("summary") or {}).get("text"):
         lines += ["", content["summary"]["text"]]

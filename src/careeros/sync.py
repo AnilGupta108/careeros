@@ -10,6 +10,7 @@ from .discovery.adapters import SEARCH_PROVIDERS
 from .discovery.catalog import db_full
 from .discovery.ingest import run_source
 from .util import now_iso, parse_iso
+from . import tenancy
 
 SETTING = "sync.live"
 STATUS = "sync.status"
@@ -121,10 +122,21 @@ def live_sync(db: Database, payload: dict | None = None) -> dict:
     if seeded:
         result["auto_seeded"] = seeded
     if result["new"] or result["updated"]:
-        result["rescored"] = rescore_all(db)
-    if result["new"]:
-        prep = prepare_matches(db)
-        result["prepared"] = len(prep.get("prepared", []))
+        current = tenancy.owner_or_none()
+        user_ids = [current] if current is not None else tenancy.user_ids(db)
+        user_results = {}
+        for uid in user_ids:
+            with tenancy.as_owner(uid):
+                if not db.one("SELECT 1 FROM candidate_facts WHERE owner_id=current_owner() AND kind='skill' AND status='verified' LIMIT 1"):
+                    continue
+                rescored = rescore_all(db)
+                prepared = 0
+                if result["new"]:
+                    prepared = len(prepare_matches(db).get("prepared", []))
+                user_results[uid] = {"rescored": rescored, "prepared": prepared}
+        result["rescored"] = sum(r["rescored"] for r in user_results.values())
+        if result["new"]:
+            result["prepared"] = sum(r["prepared"] for r in user_results.values())
     prev = last_status(db) or {}
     today = result["finished_at"][:10]
     result["sweeps_today"] = (prev.get("sweeps_today", 0) if prev.get("day") == today else 0) + 1

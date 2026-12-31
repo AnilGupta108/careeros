@@ -6,6 +6,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
+from . import tenancy
 from .db import Database
 from .util import now_iso, parse_iso
 
@@ -19,7 +20,12 @@ def _iso(dt: datetime) -> str:
 
 def enqueue(db: Database, kind: str, payload: dict | None = None, idem_key: str | None = None,
             delay_seconds: int = 0, max_attempts: int = 3) -> int | None:
-    """Add a job. A repeated idempotency key returns the original id instead of enqueuing again."""
+    """Add a job. A repeated idempotency key returns the original id instead of enqueuing again.
+
+    The job runs as the user who enqueued it (if any); scheduled workspace jobs have no owner."""
+    owner = tenancy.owner_or_none()
+    if idem_key and owner is not None:
+        idem_key = f"u{owner}:{idem_key}"
     run_after = _iso(datetime.now(timezone.utc) + timedelta(seconds=delay_seconds))
     with db.tx() as conn:
         if idem_key:
@@ -27,8 +33,8 @@ def enqueue(db: Database, kind: str, payload: dict | None = None, idem_key: str 
             if row:
                 return row["id"]
         return conn.execute(
-            "INSERT INTO worker_jobs (kind, payload, idem_key, run_after, max_attempts, created_at) VALUES (?,?,?,?,?,?)",
-            (kind, json.dumps(payload or {}), idem_key, run_after, max_attempts, now_iso())).lastrowid
+            "INSERT INTO worker_jobs (kind, payload, idem_key, run_after, max_attempts, created_at, owner_id) VALUES (?,?,?,?,?,?,?)",
+            (kind, json.dumps(payload or {}), idem_key, run_after, max_attempts, now_iso(), owner)).lastrowid
 
 
 def recover_stale(db: Database) -> int:
@@ -64,7 +70,8 @@ def run_one(db: Database, handlers: dict[str, Handler], kinds: frozenset | None 
         handler = handlers.get(job["kind"])
         if handler is None:
             raise RuntimeError(f"no handler for {job['kind']}")
-        result = handler(db, json.loads(job["payload"]))
+        with tenancy.as_owner(job.get("owner_id")):
+            result = handler(db, json.loads(job["payload"]))
         db.execute("UPDATE worker_jobs SET status='done', result=?, finished_at=?, locked_at=NULL WHERE id=?",
                    (json.dumps(result)[:20000], now_iso(), job["id"]))
     except Exception as exc:
@@ -84,7 +91,8 @@ def tick_schedules(db: Database) -> int:
     for s in db.query("SELECT * FROM schedules WHERE enabled=1"):
         last = parse_iso(s["last_run_at"])
         if last is None or now - last >= timedelta(minutes=s["interval_minutes"]):
-            enqueue(db, s["kind"], json.loads(s["payload"]), idem_key=f"sched:{s['id']}:{now.strftime('%Y%m%d%H%M')}")
+            with tenancy.as_owner(None):
+                enqueue(db, s["kind"], json.loads(s["payload"]), idem_key=f"sched:{s['id']}:{now.strftime('%Y%m%d%H%M')}")
             db.execute("UPDATE schedules SET last_run_at=? WHERE id=?", (now_iso(), s["id"]))
             fired += 1
     return fired

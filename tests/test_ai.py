@@ -3,7 +3,7 @@ import json
 import httpx
 import pytest
 
-from careeros import ai, llm
+from careeros import ai, llm, tenancy
 from careeros.security import Vault
 
 from test_core import add_job, client, db  # noqa: F401
@@ -127,10 +127,10 @@ def test_ai_years_feed_scoring_and_are_cached(db, vault, monkeypatch):
     assert out["analysis"]["min_years_experience"] == 6 and not out["cached"]
     assert ai.analyze_job(db, vault, job["id"])["cached"] and len(calls) == 1
     from careeros.matching import rescore_all
-    db.execute("INSERT INTO settings VALUES ('matching.prefs', ?, 'x', 'a')", (json.dumps({"experience_years": 2}),))
-    db.execute("UPDATE candidate_facts SET status='verified'")
+    tenancy.put_setting(db, "matching.prefs", {"experience_years": 2}, "a")
+    db.execute("UPDATE candidate_facts SET status='verified' WHERE owner_id=current_owner()")
     rescore_all(db)
-    breakdown = json.loads(db.one("SELECT breakdown FROM job_scores WHERE job_id=?", (job["id"],))["breakdown"])
+    breakdown = json.loads(db.one("SELECT breakdown FROM job_scores WHERE owner_id=current_owner() AND job_id=?", (job["id"],))["breakdown"])
     assert any(p["component"] == "experience" and "asks 6+" in p["reason"] for p in breakdown["parts"])
 
 

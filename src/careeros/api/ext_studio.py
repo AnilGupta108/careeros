@@ -164,6 +164,6 @@ def register(app: FastAPI, ctx: dict) -> None:
     @app.get("/api/studio/jobs")
     def studio_jobs(q: str = Query("", max_length=100), s: dict = Depends(viewer)) -> list:
         like = f"%{q.strip()}%"
-        return db.query("SELECT j.id, j.title, j.company, j.location, s.score FROM jobs j LEFT JOIN job_scores s ON s.job_id=j.id "
+        return db.query("SELECT j.id, j.title, j.company, j.location, s.score FROM jobs j LEFT JOIN job_scores s ON s.job_id=j.id AND s.owner_id=current_owner() "
                         "WHERE j.status='open' AND (j.title LIKE ? OR j.company LIKE ?) ORDER BY COALESCE(s.score, -1) DESC, j.id DESC LIMIT 50",
                         (like, like))

@@ -114,7 +114,7 @@ class Auth:
         expires = (datetime.now(timezone.utc) + timedelta(hours=SESSION_HOURS)).strftime("%Y-%m-%dT%H:%M:%SZ")
         with self.db.tx() as conn:
             conn.execute("UPDATE users SET failed_logins=0, locked_until=NULL WHERE id=?", (user["id"],))
-            conn.execute("INSERT INTO sessions VALUES (?,?,?,?,?,?)",
+            conn.execute("INSERT INTO sessions (token_hash, user_id, csrf, created_at, expires_at, last_seen) VALUES (?,?,?,?,?,?)",
                          (sha256_text(token), user["id"], csrf, now_iso(), expires, now_iso()))
             self.db.audit(user["username"], "login", "user", user["id"], json.dumps(detail) if detail else "{}", conn=conn)
         return {"token": token, "csrf": csrf, "user": {"id": user["id"], "username": user["username"], "role": user["role"]}}
@@ -123,14 +123,21 @@ class Auth:
         if not token:
             return None
         row = self.db.one(
-            "SELECT s.csrf, s.expires_at, u.id, u.username, u.role, u.disabled FROM sessions s "
-            "JOIN users u ON u.id=s.user_id WHERE s.token_hash=?", (sha256_text(token),))
+            "SELECT s.csrf, s.expires_at, s.view_as, u.id, u.username, u.role, u.disabled, v.username AS view_as_name "
+            "FROM sessions s JOIN users u ON u.id=s.user_id LEFT JOIN users v ON v.id=s.view_as AND v.disabled=0 "
+            "WHERE s.token_hash=?", (sha256_text(token),))
         if not row or row["disabled"]:
             return None
         expires = parse_iso(row["expires_at"])
         if not expires or expires < datetime.now(timezone.utc):
             return None
-        return {"id": row["id"], "username": row["username"], "role": row["role"], "csrf": row["csrf"]}
+        # Only an admin may view another user's workspace; the view is read-only and audited (see api/app.py).
+        view_as = row["view_as"] if row["role"] == "admin" and row["view_as_name"] and row["view_as"] != row["id"] else None
+        return {"id": row["id"], "username": row["username"], "role": row["role"], "csrf": row["csrf"],
+                "owner_id": view_as or row["id"], "view_as": ({"id": view_as, "username": row["view_as_name"]} if view_as else None)}
+
+    def set_view_as(self, token: str, user_id: int | None) -> None:
+        self.db.execute("UPDATE sessions SET view_as=? WHERE token_hash=?", (user_id, sha256_text(token)))
 
     def logout(self, token: str | None) -> None:
         if token:

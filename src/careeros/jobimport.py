@@ -123,7 +123,7 @@ def _store(db: Database, jobs: list[dict]) -> dict:
     upsert_jobs(db, _manual_source(db), jobs, complete=False)
     j = jobs[0]
     rescore_all(db)
-    row = db.one("SELECT j.id, j.title, j.company, s.score, s.verdict FROM jobs j LEFT JOIN job_scores s ON s.job_id=j.id "
+    row = db.one("SELECT j.id, j.title, j.company, s.score, s.verdict FROM jobs j LEFT JOIN job_scores s ON s.job_id=j.id AND s.owner_id=current_owner() "
                  "WHERE j.provider=? AND j.tenant=? AND j.external_id=?", (j["provider"], j["tenant"], j["external_id"]))
     return {"job_id": row["id"], "title": row["title"], "company": row["company"], "score": row["score"],
             "verdict": row["verdict"]}

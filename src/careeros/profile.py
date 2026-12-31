@@ -5,6 +5,7 @@ import re
 from .db import Database
 from .matching import SKILL_VOCAB, canon, mentions
 from .util import now_iso
+from . import tenancy
 
 MONTH = r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
 DATE_VALUE = rf"(?:{MONTH}\.?\s+)?(?:19|20)\d{{2}}"
@@ -142,7 +143,7 @@ def extract(text: str) -> dict:
 
 def import_resume(db: Database, text: str, source: str, actor: str) -> dict:
     result = extract(text)
-    existing = {(f["kind"], canon(f["subject"])) for f in db.query("SELECT kind, subject FROM candidate_facts")}
+    existing = {(f["kind"], canon(f["subject"])) for f in db.query("SELECT kind, subject FROM candidate_facts WHERE owner_id=current_owner()")}
     added = skipped = 0
     with db.tx() as conn:
         for p in result["proposals"]:
@@ -155,7 +156,8 @@ def import_resume(db: Database, text: str, source: str, actor: str) -> dict:
                                (p["kind"], p["subject"], p["body"], p["level"], p.get("start_date"), p.get("end_date"), now_iso())).lastrowid
             conn.execute("INSERT INTO fact_evidence (fact_id, source, quote, created_at) VALUES (?,?,?,?)", (fid, source, p["quote"], now_iso()))
             added += 1
-        if result["suggested_name"] and not conn.execute("SELECT 1 FROM settings WHERE key='profile.name'").fetchone():
-            conn.execute("INSERT INTO settings VALUES ('profile.name',?,?,?)", (f'"{result["suggested_name"]}"', now_iso(), actor))
+        if (result["suggested_name"] and not conn.execute(
+                "SELECT 1 FROM user_settings WHERE owner_id=current_owner() AND key='profile.name'").fetchone()):
+            tenancy.put_setting(db, "profile.name", result["suggested_name"], actor, conn=conn)
         db.audit(actor, "profile.import", "profile", source, f'{{"added": {added}, "skipped": {skipped}}}', conn)
     return {"added": added, "skipped": skipped, "name": result["suggested_name"]}

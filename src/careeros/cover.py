@@ -12,6 +12,7 @@ from .matching import LEVEL_CREDIT, display, mentions
 from .profile import DATE_RANGE
 from .resume import validate_resume
 from .util import now_iso, sha256_text
+from . import tenancy
 
 
 def _first_line(body: str) -> str:
@@ -24,7 +25,7 @@ def build_cover_letter(db: Database, job: dict) -> dict:
     Only the greeting, the role/company line and the sign-off are template text; they make no claims about the candidate.
     """
     text = f"{job['title']}\n{job['description']}"
-    facts = db.query("SELECT * FROM candidate_facts WHERE status='verified'")
+    facts = db.query("SELECT * FROM candidate_facts WHERE owner_id=current_owner() AND status='verified'")
     skills = sorted((f for f in facts if f["kind"] == "skill" and mentions(text, f["subject"])),
                     key=lambda f: -LEVEL_CREDIT.get(f["level"], 0.3))
 
@@ -97,7 +98,7 @@ def polish_cover_letter(db: Database, vault, cid: int, actor: str) -> dict:
     close in length; otherwise the verified original sentence is used. The model never sees the job posting."""
     from .llm import complete
 
-    row = db.one("SELECT job_id, content FROM cover_letters WHERE id=?", (cid,))
+    row = db.one("SELECT job_id, content FROM cover_letters WHERE owner_id=current_owner() AND id=?", (cid,))
     if not row:
         raise ValueError("cover letter not found")
     content = json.loads(row["content"])

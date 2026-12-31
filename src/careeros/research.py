@@ -16,6 +16,7 @@ from .enrich import ATS_HOSTS, Fetcher, _default_fetch, clean_domain
 from .llm import LLMError, complete_json
 from .security import Vault
 from .util import domain_of, html_to_text, injection_flags, now_iso
+from . import tenancy
 
 MAX_PAGES_LIMIT = 5
 PAGE_CHARS = 9000
@@ -53,7 +54,7 @@ def plan_urls(subject: str, extra_urls: list[str] | None, db: Database | None, m
             if domain:
                 break
         if not domain:
-            row = db.one("SELECT company_domain FROM contacts WHERE lower(company)=lower(?) AND company_domain<>'' LIMIT 1",
+            row = db.one("SELECT company_domain FROM contacts WHERE owner_id=current_owner() AND lower(company)=lower(?) AND company_domain<>'' LIMIT 1",
                          (subject.strip(),))
             domain = (row or {}).get("company_domain", "")
     if domain:
@@ -131,12 +132,12 @@ def run_research(db: Database, vault: Vault, subject: str, question: str, urls: 
 
 
 def get_run(db: Database, run_id: int) -> dict | None:
-    row = db.one("SELECT * FROM research_runs WHERE id=?", (run_id,))
+    row = db.one("SELECT * FROM research_runs WHERE owner_id=current_owner() AND id=?", (run_id,))
     return _decode(row) if row else None
 
 
 def list_runs(db: Database, limit: int = 50) -> list[dict]:
-    rows = db.query("SELECT id, subject, question, status, result, model, created_by, created_at FROM research_runs "
+    rows = db.query("SELECT id, subject, question, status, result, model, created_by, created_at FROM research_runs WHERE owner_id=current_owner() "
                     "ORDER BY id DESC LIMIT ?", (limit,))
     return [_decode(r) for r in rows]
 

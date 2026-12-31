@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 from . import llm
 from .db import Database
+from . import tenancy
 from .util import now_iso, parse_iso
 
 
@@ -24,7 +25,7 @@ def _since(value: str | None) -> str | None:
 def _activity(db: Database, since: str | None) -> list[dict]:
     events: list[dict] = []
     clause, params = (" AND at>?", (since,)) if since else ("", ())
-    for row in db.query("SELECT at,action,entity,entity_id FROM audit_events WHERE 1=1" + clause +
+    for row in db.query("SELECT at,action,entity,entity_id FROM audit_events WHERE actor=(SELECT username FROM users WHERE id=current_owner())" + clause +
                         " ORDER BY at DESC,id DESC LIMIT 100", params):
         action = str(row["action"] or "activity").replace("_", " ").replace(".", " · ")[:100]
         ref = f"{row['entity']}:{row['entity_id']}" if row.get("entity") and row.get("entity_id") else None
@@ -42,9 +43,10 @@ def _activity(db: Database, since: str | None) -> list[dict]:
                            "summary": f"Worker {str(row['kind'])[:60]} {status}", "ref": f"worker:{row['id']}",
                            "ok": status in ("done", "complete") if status else None})
 
-    app_clause, app_args = (" WHERE at>?", (since,)) if since else ("", ())
-    for row in db.query("SELECT id,application_id,at,from_state,to_state FROM application_events" + app_clause +
-                        " ORDER BY at DESC,id DESC LIMIT 100", app_args):
+    app_clause, app_args = (" AND e.at>?", (since,)) if since else ("", ())
+    for row in db.query("SELECT e.id,e.application_id,e.at,e.from_state,e.to_state FROM application_events e "
+                        "JOIN applications a ON a.id=e.application_id AND a.owner_id=current_owner() WHERE 1=1" + app_clause +
+                        " ORDER BY e.at DESC,e.id DESC LIMIT 100", app_args):
         before = str(row.get("from_state") or "new").replace("_", " ").lower()
         after = str(row.get("to_state") or "updated").replace("_", " ").lower()
         events.append({"at": row["at"], "kind": "application", "summary": f"Application {before} → {after}",
@@ -58,8 +60,8 @@ def _activity(db: Database, since: str | None) -> list[dict]:
                        "ok": bool(row["ok"])})
 
     if _table_exists(db, "outreach"):
-        out_clause, out_args = (" WHERE created_at>? OR sent_at>? OR replied_at>?", (since, since, since)) if since else ("", ())
-        for row in db.query("SELECT id,status,created_at,sent_at,replied_at FROM outreach" + out_clause +
+        out_clause, out_args = (" AND (created_at>? OR sent_at>? OR replied_at>?)", (since, since, since)) if since else ("", ())
+        for row in db.query("SELECT id,status,created_at,sent_at,replied_at FROM outreach WHERE owner_id=current_owner()" + out_clause +
                             " ORDER BY COALESCE(replied_at,sent_at,created_at) DESC,id DESC LIMIT 100", out_args):
             status = str(row.get("status") or "")
             if row.get("replied_at") and (not since or row["replied_at"] > since):
@@ -101,6 +103,9 @@ def _mail_expired(mail, vault, user_id: int) -> list[str]:
 def live_status(db: Database, worker=None, vault=None, mail=None, linkedin=None, user_id: int | None = None,
                 since: str | None = None) -> dict:
     """Return a bounded operational snapshot with a body- and secret-free activity stream."""
+    bound_user = tenancy.owner_or_none()
+    if bound_user is not None:
+        user_id = bound_user
     since = _since(since)
     now = datetime.now(timezone.utc)
     today = now.strftime("%Y-%m-%d")
@@ -131,22 +136,24 @@ def live_status(db: Database, worker=None, vault=None, mail=None, linkedin=None,
 
     funnel = {
         "discovered": db.one("SELECT COUNT(*) n FROM jobs WHERE status IN ('open','stale')")["n"],
-        "matched": db.one("SELECT COUNT(*) n FROM job_scores sc JOIN jobs j ON j.id=sc.job_id "
+        "matched": db.one("SELECT COUNT(*) n FROM job_scores sc JOIN jobs j ON j.id=sc.job_id AND sc.owner_id=current_owner() "
                            "WHERE j.status='open' AND sc.verdict IN ('strong','possible')")["n"],
-        "prepared": db.one("SELECT COUNT(*) n FROM applications WHERE state IN ('DOCS_READY','AWAITING_APPROVAL','APPROVED',"
+        "prepared": db.one("SELECT COUNT(*) n FROM applications WHERE owner_id=current_owner() AND state IN ('DOCS_READY','AWAITING_APPROVAL','APPROVED',"
                            "'SUBMITTING','SUBMITTED_UNVERIFIED','SUBMITTED_VERIFIED','INTERVIEW','OFFER')")["n"],
-        "awaiting_approval": db.one("SELECT COUNT(*) n FROM applications WHERE state='AWAITING_APPROVAL'")["n"],
-        "submitted": db.one("SELECT COUNT(*) n FROM applications WHERE state IN ('SUBMITTED_UNVERIFIED','SUBMITTED_VERIFIED')")["n"],
-        "interview": db.one("SELECT COUNT(*) n FROM applications WHERE UPPER(state) LIKE '%INTERVIEW%'")["n"],
-        "offer": db.one("SELECT COUNT(*) n FROM applications WHERE UPPER(state) LIKE '%OFFER%'")["n"],
+        "awaiting_approval": db.one("SELECT COUNT(*) n FROM applications WHERE owner_id=current_owner() AND state='AWAITING_APPROVAL'")["n"],
+        "submitted": db.one("SELECT COUNT(*) n FROM applications WHERE owner_id=current_owner() AND state IN ('SUBMITTED_UNVERIFIED','SUBMITTED_VERIFIED')")["n"],
+        "interview": db.one("SELECT COUNT(*) n FROM applications WHERE owner_id=current_owner() AND UPPER(state) LIKE '%INTERVIEW%'")["n"],
+        "offer": db.one("SELECT COUNT(*) n FROM applications WHERE owner_id=current_owner() AND UPPER(state) LIKE '%OFFER%'")["n"],
     }
-    prepared_today = db.one("SELECT COUNT(DISTINCT application_id) n FROM application_events WHERE to_state IN "
-                            "('DOCS_READY','AWAITING_APPROVAL') AND substr(at,1,10)=?", (today,))["n"]
-    emails_audit = db.one("SELECT COUNT(*) n FROM audit_events WHERE action='mail.send' AND substr(at,1,10)=?", (today,))["n"]
+    prepared_today = db.one("SELECT COUNT(DISTINCT e.application_id) n FROM application_events e "
+                            "JOIN applications a ON a.id=e.application_id AND a.owner_id=current_owner() "
+                            "WHERE e.to_state IN ('DOCS_READY','AWAITING_APPROVAL') AND substr(e.at,1,10)=?", (today,))["n"]
+    emails_audit = db.one("SELECT COUNT(*) n FROM audit_events WHERE actor=(SELECT username FROM users WHERE id=current_owner()) "
+                              "AND action='mail.send' AND substr(at,1,10)=?", (today,))["n"]
     outreach_sent = outreach_replies = 0
     if _table_exists(db, "outreach"):
-        outreach_sent = db.one("SELECT COUNT(*) n FROM outreach WHERE sent_at IS NOT NULL AND substr(sent_at,1,10)=?", (today,))["n"]
-        outreach_replies = db.one("SELECT COUNT(*) n FROM outreach WHERE replied_at IS NOT NULL AND substr(replied_at,1,10)=?", (today,))["n"]
+        outreach_sent = db.one("SELECT COUNT(*) n FROM outreach WHERE owner_id=current_owner() AND sent_at IS NOT NULL AND substr(sent_at,1,10)=?", (today,))["n"]
+        outreach_replies = db.one("SELECT COUNT(*) n FROM outreach WHERE owner_id=current_owner() AND replied_at IS NOT NULL AND substr(replied_at,1,10)=?", (today,))["n"]
     today_counts = {
         "jobs_found": db.one("SELECT COUNT(*) n FROM jobs WHERE substr(first_seen_at,1,10)=?", (today,))["n"],
         "prepared": prepared_today,
@@ -174,7 +181,7 @@ def live_status(db: Database, worker=None, vault=None, mail=None, linkedin=None,
                           "summary": f"{funnel['awaiting_approval']} application(s) awaiting approval", "page": "inbox"})
     due = 0
     if _table_exists(db, "outreach"):
-        due = db.one("SELECT COUNT(*) n FROM outreach WHERE due_at IS NOT NULL AND due_at<=? "
+        due = db.one("SELECT COUNT(*) n FROM outreach WHERE owner_id=current_owner() AND due_at IS NOT NULL AND due_at<=? "
                      "AND status NOT IN ('sent','replied','cancelled','done','skipped')", (now_iso(),))["n"]
     if due:
         attention.append({"kind": "follow_up", "count": due, "summary": f"{due} follow-up(s) due", "page": "outreach"})

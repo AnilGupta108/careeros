@@ -42,7 +42,7 @@ def _job_row(db: Database, job_id: Any) -> dict | None:
     if jid < 1:
         return None
     return db.one("SELECT j.*, sc.score, sc.verdict, sc.breakdown FROM jobs j "
-                   "LEFT JOIN job_scores sc ON sc.job_id=j.id WHERE j.id=?", (jid,))
+                   "LEFT JOIN job_scores sc ON sc.job_id=j.id AND sc.owner_id=current_owner() WHERE j.id=?", (jid,))
 
 
 def search_jobs(db: Database, args: dict) -> dict:
@@ -76,7 +76,7 @@ def search_jobs(db: Database, args: dict) -> dict:
             pass
     rows = db.query("SELECT j.id,j.title,j.company,j.location,j.remote,j.employment_type,j.provider,j.url,j.apply_url,"
                     "j.description,j.first_seen_at,sc.score,sc.verdict,sc.breakdown "
-                    "FROM jobs j LEFT JOIN job_scores sc ON sc.job_id=j.id WHERE " + " AND ".join(where) +
+                    "FROM jobs j LEFT JOIN job_scores sc ON sc.job_id=j.id AND sc.owner_id=current_owner() WHERE " + " AND ".join(where) +
                     " ORDER BY COALESCE(sc.score,-1) DESC,j.first_seen_at DESC,j.id DESC LIMIT ?",
                     (*params, _limit(args.get("limit"), 10, 25)))
     for row in rows:
@@ -85,7 +85,7 @@ def search_jobs(db: Database, args: dict) -> dict:
             row["breakdown"] = json.loads(row["breakdown"]) if row.get("breakdown") else None
         except (TypeError, ValueError):
             row["breakdown"] = None
-    total = db.one("SELECT COUNT(*) n FROM jobs j LEFT JOIN job_scores sc ON sc.job_id=j.id WHERE " +
+    total = db.one("SELECT COUNT(*) n FROM jobs j LEFT JOIN job_scores sc ON sc.job_id=j.id AND sc.owner_id=current_owner() WHERE " +
                    " AND ".join(where), tuple(params))["n"]
     return {"jobs": rows, "total": total}
 
@@ -110,22 +110,22 @@ def job_gaps(db: Database, args: dict) -> dict:
     cov = autopilot.coverage(db, row)
     relevant = []
     terms = [canon(term) for term in cov["required"]]
-    for fact in db.query("SELECT id,subject FROM candidate_facts WHERE kind='skill' AND status='verified' ORDER BY id"):
+    for fact in db.query("SELECT id,subject FROM candidate_facts WHERE kind='skill' AND status='verified' AND owner_id=current_owner() ORDER BY id"):
         if any(canon(fact["subject"]) == term for term in terms):
             relevant.append(fact)
     return {"job_id": row["id"], "coverage": cov, "verified_skill_facts": relevant}
 
 
 def pipeline_summary(db: Database, args: dict | None = None) -> dict:
-    states = db.query("SELECT state,COUNT(*) count FROM applications GROUP BY state ORDER BY state")
+    states = db.query("SELECT state,COUNT(*) count FROM applications WHERE owner_id=current_owner() GROUP BY state ORDER BY state")
     return {"applications_by_state": states,
             "open_jobs": db.one("SELECT COUNT(*) n FROM jobs WHERE status='open'")["n"],
-            "matched_jobs": db.one("SELECT COUNT(*) n FROM job_scores WHERE verdict IN ('strong','possible')")["n"],
-            "awaiting_approval": db.one("SELECT COUNT(*) n FROM applications WHERE state='AWAITING_APPROVAL'")["n"]}
+            "matched_jobs": db.one("SELECT COUNT(*) n FROM job_scores WHERE owner_id=current_owner() AND verdict IN ('strong','possible')")["n"],
+            "awaiting_approval": db.one("SELECT COUNT(*) n FROM applications WHERE owner_id=current_owner() AND state='AWAITING_APPROVAL'")["n"]}
 
 
 def list_facts(db: Database, args: dict) -> dict:
-    where, params = ["status='verified'"], []
+    where, params = ["status='verified'", "owner_id=current_owner()"], []
     kind = str(args.get("kind") or "")[:30]
     if kind in {"skill", "experience", "project", "education", "credential", "metric", "contact", "preference", "authorization"}:
         where.append("kind=?")
@@ -295,7 +295,7 @@ def chat(db: Database, vault, message: str, thread: str = "default") -> dict:
 
 def history(db: Database, thread: str = "default", limit: int = 100) -> dict:
     thread = re.sub(r"[^\w .:-]", "", str(thread or "default"), flags=re.UNICODE)[:MAX_THREAD] or "default"
-    rows = db.query("SELECT role,content,meta,created_at FROM chat_messages WHERE thread=? ORDER BY id DESC LIMIT ?",
+    rows = db.query("SELECT role,content,meta,created_at FROM chat_messages WHERE thread=? AND owner_id=current_owner() ORDER BY id DESC LIMIT ?",
                     (thread, _limit(limit, 100, 200)))[::-1]
     messages = []
     for row in rows:
@@ -309,7 +309,7 @@ def history(db: Database, thread: str = "default", limit: int = 100) -> dict:
 
 def clear_history(db: Database, thread: str = "default") -> dict:
     thread = re.sub(r"[^\w .:-]", "", str(thread or "default"), flags=re.UNICODE)[:MAX_THREAD] or "default"
-    removed = db.execute("DELETE FROM chat_messages WHERE thread=?", (thread,))
+    removed = db.execute("DELETE FROM chat_messages WHERE thread=? AND owner_id=current_owner()", (thread,))
     return {"thread": thread, "deleted": removed}
 
 
@@ -340,7 +340,7 @@ def tailor_live(db: Database, vault, job_id: int, instruction: str, base_resume:
         raise ValueError("job not found")
     instruction = re.sub(r"\s+", " ", str(instruction or "Tailor the resume to this job."))[:500]
     if base_resume is None:
-        previous = db.one("SELECT content FROM resume_versions WHERE job_id=? AND valid=1 ORDER BY id DESC LIMIT 1", (job_id,))
+        previous = db.one("SELECT content FROM resume_versions WHERE job_id=? AND owner_id=current_owner() AND valid=1 ORDER BY id DESC LIMIT 1", (job_id,))
         base = _clean_base(json.loads(previous["content"])) if previous else autopilot.tailor(db, job)
     else:
         base = _clean_base(base_resume)
@@ -349,7 +349,7 @@ def tailor_live(db: Database, vault, job_id: int, instruction: str, base_resume:
         base = autopilot.tailor(db, job)
         base_check = validate_resume(db, base)
     before = _resume_coverage(db, job, base)
-    verified = {str(f["id"]): f for f in db.query("SELECT id,kind,subject,body FROM candidate_facts WHERE status='verified'")}
+    verified = {str(f["id"]): f for f in db.query("SELECT id,kind,subject,body FROM candidate_facts WHERE status='verified' AND owner_id=current_owner()")}
     source_bullets = {}
     for section in base.get("sections", []):
         for bullet in section.get("bullets", []):

@@ -145,7 +145,7 @@ def _legacy_kind(title: str) -> str:
 
 def build_layout(db: Database, content: dict) -> dict:
     """Resolve stored resume content (fact ids) into display strings, grouped into headed blocks."""
-    facts = {f["id"]: f for f in db.query("SELECT id, kind, subject FROM candidate_facts")}
+    facts = {f["id"]: f for f in db.query("SELECT id, kind, subject FROM candidate_facts WHERE owner_id=current_owner()")}
     headline = content.get("headline") or ""
     contacts = []
     for fid in content.get("contact_ids", []):

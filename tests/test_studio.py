@@ -5,7 +5,7 @@ import pytest
 from docx import Document
 
 from careeros import resume_render as rr
-from careeros import studio
+from careeros import studio, tenancy
 from careeros.studio import StudioError
 from test_core import add_job, client, db, fact  # noqa: F401  (fixtures)
 
@@ -176,3 +176,44 @@ def test_optimise_needs_pro_and_attestation(client):
     assert r.json()["after"] >= 90
     client.put("/api/studio/plan", json={"username": "admin", "plan": "free"})
     assert client.post(f"/api/studio/builds/{bid}/optimize", json={"confirm_skills": []}).status_code == 402
+
+
+def _second_user(client):
+    from fastapi.testclient import TestClient
+    from test_core import PW
+    d = client.app.state.db
+    from careeros.security import Auth
+    Auth(d).create_user("bob", PW, "operator")
+    other = TestClient(client.app, base_url="http://testserver")
+    r = other.post("/api/login", json={"username": "bob", "password": PW})
+    assert r.status_code == 200, r.text
+    other.headers["X-CSRF-Token"] = r.json()["csrf"]
+    return other, r.json()["user"]["id"]
+
+
+def test_other_user_cannot_see_or_touch_a_build(client):
+    job = seed(client.app.state.db)
+    bid = client.post("/api/studio/build", json={"job_id": job["id"], "template": "jake"}).json()["id"]
+    other, _ = _second_user(client)
+    assert other.get("/api/studio/builds").json() == []
+    base = f"/api/studio/builds/{bid}"
+    for path in ("", "/file/pdf", "/file/txt", "/bundle", "/versions", "/optimize", "/recruiter"):
+        assert other.get(base + path).status_code == 404, path
+    assert other.post(base + "/apply", json={"suggestion_ids": ["x"]}).status_code == 404
+    assert other.post(base + "/optimize", json={"confirm_skills": []}).status_code in (402, 404)  # plan gate may answer first
+    assert other.post(base + "/duplicate", json={}).status_code == 404
+    assert other.delete(base).status_code == 404
+    assert client.get(base).status_code == 200
+
+
+def test_other_user_confirm_skills_and_bulk_are_isolated(client):
+    d = client.app.state.db
+    job = seed(d)
+    other, uid = _second_user(client)
+    rust = d.one("SELECT id FROM candidate_facts WHERE subject='Rust'")["id"]
+    with tenancy.as_owner(uid):
+        out = studio.confirm_skills(d, {"username": "bob"}, ["Rust"], job["id"])
+        assert out[0]["was"] is None and out[0]["id"] != rust
+        assert studio.list_builds(d) == []
+        assert d.one("SELECT 1 x FROM job_scores WHERE job_id=?", (job["id"],)) is None
+    assert d.one("SELECT status FROM candidate_facts WHERE id=?", (rust,))["status"] == "proposed"

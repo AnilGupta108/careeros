@@ -9,6 +9,7 @@ from .llm import LLMError, complete_json, get_config
 from .matching import canon, mentions
 from .security import Vault
 from .util import now_iso
+from . import tenancy
 
 SENIORITY = {"intern", "junior", "mid", "senior", "lead", "principal", "unknown"}
 FACT_KINDS = {"skill", "experience", "education", "project", "credential"}
@@ -123,7 +124,7 @@ def ai_extract_facts(db: Database, vault: Vault | None, text: str, source: str, 
     vault = vault or _vault
     raw, out = complete_json(db, vault, RESUME_SYSTEM, f"<resume>\n{text[:20000]}\n</resume>", purpose="resume_import")
     haystack = _norm(text)
-    existing = {(f["kind"], canon(f["subject"])) for f in db.query("SELECT kind, subject FROM candidate_facts")}
+    existing = {(f["kind"], canon(f["subject"])) for f in db.query("SELECT kind, subject FROM candidate_facts WHERE owner_id=current_owner()")}
     added, rejected = 0, []
     with db.tx() as conn:
         for fact in (raw.get("facts") or [])[:80]:
@@ -162,7 +163,7 @@ def enrich_candidates(db: Database, limit: int) -> dict:
     """Analyse the best-scoring open jobs that have no current analysis (bounded per run), for prepare/rescore."""
     if not ai_enabled(db):
         return {"analyzed": 0}
-    rows = db.query("SELECT j.id FROM jobs j JOIN job_scores s ON s.job_id=j.id LEFT JOIN job_analysis a ON a.job_id=j.id "
+    rows = db.query("SELECT j.id FROM jobs j JOIN job_scores s ON s.job_id=j.id AND s.owner_id=current_owner() LEFT JOIN job_analysis a ON a.job_id=j.id "
                     "WHERE j.status='open' AND s.verdict IN ('strong','possible','review') "
                     "AND (a.job_id IS NULL OR a.content_hash != j.content_hash) ORDER BY s.score DESC LIMIT ?", (limit,))
     done, errors = 0, []

@@ -34,30 +34,46 @@ from ..mail import MailError, MailService
 from ..resume import render_text, save_resume, validate_resume
 from ..security import CHALLENGE_MINUTES, Auth, Vault, role_allows
 from ..util import now_iso
+from .. import tenancy
+from starlette.concurrency import run_in_threadpool
 from ..worker import WorkerPool, enqueue
 
 COOKIE = "careeros_session"
+# Requests an admin may still make while viewing another user's workspace (everything else is read-only then).
+VIEW_AS_WRITABLE = {"/api/view-as", "/api/logout"}
 MFA_COOKIE = "careeros_mfa"
 STATIC = Path(__file__).resolve().parent.parent / "static"
 # Python < 3.13 (e.g. the python:3.12 Docker image) may not map .woff2; register it explicitly.
 mimetypes.add_type("font/woff2", ".woff2")
 HIDDEN_TABLES = {"sessions", "credentials", "users", "recovery_codes", "mfa_challenges"}
 EDITABLE_TABLES = {"jobs", "job_sources", "candidate_facts", "fact_evidence", "integrations", "schedules", "settings"}
-SETTING_KEYS = {"matching.prefs", "discovery.min_interval_seconds", "ui.page_size"}
+SETTING_KEYS = {"discovery.min_interval_seconds", "ui.page_size"}
 
 
 def make_handlers() -> dict:
-    def discover(db: Database, payload: dict) -> dict:
-        if payload.get("source_id"):
-            result = run_source(db, int(payload["source_id"]))
-            rescore_all(db)
-            return {**result, **prepare_matches(db)}
-        results = discover_enabled(db)
-        rescore_all(db)
+    def per_user(db: Database, prepare_packs: bool = False) -> dict:
+        current = tenancy.owner_or_none()
+        user_ids = [current] if current is not None else tenancy.user_ids(db)
+        results = {}
+        for uid in user_ids:
+            with tenancy.as_owner(uid):
+                if not db.one("SELECT 1 FROM candidate_facts WHERE owner_id=current_owner() AND kind='skill' AND status='verified' LIMIT 1"):
+                    continue
+                result = {"rescored": rescore_all(db)}
+                if prepare_packs:
+                    result.update(prepare_matches(db))
+                results[uid] = result
         return results
 
+    def discover(db: Database, payload: dict) -> dict:
+        result = run_source(db, int(payload["source_id"])) if payload.get("source_id") else discover_enabled(db)
+        users = per_user(db, prepare_packs=True)
+        return {"catalog": result, "rescored": sum(item["rescored"] for item in users.values()),
+                "prepared": sum(len(item.get("prepared", [])) for item in users.values())}
+
     def rescore(db: Database, payload: dict) -> dict:
-        return {"rescored": rescore_all(db)}
+        users = per_user(db)
+        return {"rescored": sum(result["rescored"] for result in users.values())}
 
     def scan_careers(db: Database, payload: dict) -> dict:
         from ..discovery import careers
@@ -142,7 +158,17 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
             origin = request.headers.get("origin")
             if origin and origin.split("://", 1)[-1] != request.headers.get("host"):
                 return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
-        resp = await call_next(request)
+        # Bind the signed-in user's data scope before routing so every query in this request is filtered to it.
+        session = await run_in_threadpool(auth.session, request.cookies.get(COOKIE)) if request.cookies.get(COOKIE) else None
+        if (session and session["view_as"] and request.method not in ("GET", "HEAD", "OPTIONS")
+                and request.url.path not in VIEW_AS_WRITABLE):
+            return JSONResponse({"detail": f"read-only while viewing as {session['view_as']['username']}; exit the view to make changes"},
+                                status_code=403)
+        token = tenancy.set_owner(session["owner_id"] if session else None)
+        try:
+            resp = await call_next(request)
+        finally:
+            tenancy.reset_owner(token)
         resp.headers["X-Content-Type-Options"] = "nosniff"
         # Resume Studio previews its own PDFs in a same-origin iframe; every other response stays unframeable.
         framable = request.url.path.startswith("/api/studio/") and request.query_params.get("inline") == "1"
@@ -162,6 +188,8 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
                 raise HTTPException(403, "missing or invalid CSRF token")
             if not role_allows(session["role"], needed):
                 raise HTTPException(403, f"requires {needed} role")
+            if tenancy.owner_or_none() != session["owner_id"]:
+                raise HTTPException(500, "data scope not bound for this request")
             return session
         return dep
 
@@ -214,7 +242,25 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
 
     @app.get("/api/me")
     def me(s: dict = Depends(viewer)) -> dict:
-        return {"user": {"id": s["id"], "username": s["username"], "role": s["role"]}, "csrf": s["csrf"]}
+        return {"user": {"id": s["id"], "username": s["username"], "role": s["role"]}, "csrf": s["csrf"], "view_as": s["view_as"]}
+
+    @app.post("/api/view-as")
+    def view_as(body: dict, request: Request, s: dict = Depends(admin)) -> dict:
+        """Admin support view of one user's workspace: read-only, audited, cleared by sending user_id null."""
+        target = body.get("user_id")
+        if target in (None, "", s["id"]):
+            auth.set_view_as(request.cookies.get(COOKIE), None)
+            if s["view_as"]:
+                db.audit(s["username"], "admin.view_as.stop", "user", s["view_as"]["id"])
+            return {"view_as": None}
+        if not isinstance(target, int):
+            raise HTTPException(400, "user_id must be an integer or null")
+        user = db.one("SELECT id, username FROM users WHERE id=? AND disabled=0", (target,))
+        if not user:
+            raise HTTPException(404, "user not found")
+        auth.set_view_as(request.cookies.get(COOKIE), user["id"])
+        db.audit(s["username"], "admin.view_as.start", "user", user["id"], json.dumps({"username": user["username"]}))
+        return {"view_as": {"id": user["id"], "username": user["username"]}}
 
     # ---------- overview ----------
     @app.get("/api/overview")
@@ -226,10 +272,10 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
                      "closed": count("SELECT COUNT(*) n FROM jobs WHERE status='closed'")},
             "sources": count("SELECT COUNT(*) n FROM job_sources"),
             "sources_failing": count("SELECT COUNT(*) n FROM job_sources WHERE last_status='error'"),
-            "facts": {"verified": count("SELECT COUNT(*) n FROM candidate_facts WHERE status='verified'"),
-                      "proposed": count("SELECT COUNT(*) n FROM candidate_facts WHERE status='proposed'")},
-            "applications": db.query("SELECT state, COUNT(*) n FROM applications GROUP BY state"),
-            "awaiting_approval": count("SELECT COUNT(*) n FROM applications WHERE state='AWAITING_APPROVAL'"),
+            "facts": {"verified": count("SELECT COUNT(*) n FROM candidate_facts WHERE owner_id=current_owner() AND status='verified'"),
+                      "proposed": count("SELECT COUNT(*) n FROM candidate_facts WHERE owner_id=current_owner() AND status='proposed'")},
+            "applications": db.query("SELECT state, COUNT(*) n FROM applications WHERE owner_id=current_owner() GROUP BY state"),
+            "awaiting_approval": count("SELECT COUNT(*) n FROM applications WHERE owner_id=current_owner() AND state='AWAITING_APPROVAL'"),
             "queue": db.query("SELECT status, COUNT(*) n FROM worker_jobs GROUP BY status"),
             "worker": {"alive": worker.is_alive(), "paused": worker.paused, "heartbeat": worker.heartbeat,
                        "workers": worker.status()},
@@ -254,7 +300,7 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
             args.append((datetime.now(timezone.utc) - timedelta(hours=min(since_hours, 24 * 90))).strftime("%Y-%m-%dT%H:%M:%S"))
         order = {"newest": "j.first_seen_at DESC, j.id DESC", "company": "j.company COLLATE NOCASE, COALESCE(sc.score,-1) DESC",
                  "score": "COALESCE(sc.score,-1) DESC, j.id DESC"}.get(sort, "COALESCE(sc.score,-1) DESC, j.id DESC")
-        base = f"FROM jobs j LEFT JOIN job_scores sc ON sc.job_id=j.id LEFT JOIN applications a ON a.job_id=j.id WHERE {' AND '.join(where)}"
+        base = f"FROM jobs j LEFT JOIN job_scores sc ON sc.job_id=j.id AND sc.owner_id=current_owner() LEFT JOIN applications a ON a.job_id=j.id AND a.owner_id=current_owner() WHERE {' AND '.join(where)}"
         rows = db.query(
             "SELECT j.id, j.title, j.company, j.location, j.remote, j.provider, j.status, j.url, j.posted_at, j.injection_flags,"
             f" j.first_seen_at, sc.score, sc.verdict, a.state AS app_state {base} ORDER BY {order} LIMIT ? OFFSET ?",
@@ -270,7 +316,7 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
         job = db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
         if not job:
             raise HTTPException(404, "not found")
-        score = db.one("SELECT * FROM job_scores WHERE job_id=?", (job_id,))
+        score = db.one("SELECT * FROM job_scores WHERE owner_id=current_owner() AND job_id=?", (job_id,))
         if score:
             score["breakdown"] = json.loads(score["breakdown"])
         analysis = db.one("SELECT analysis, dropped, model, created_at, content_hash FROM job_analysis WHERE job_id=?", (job_id,))
@@ -279,7 +325,7 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
                         "model": analysis["model"], "created_at": analysis["created_at"],
                         "current": analysis["content_hash"] == job["content_hash"]}
         return {"job": job, "score": score, "analysis": analysis,
-                "application": db.one("SELECT * FROM applications WHERE job_id=?", (job_id,))}
+                "application": db.one("SELECT * FROM applications WHERE owner_id=current_owner() AND job_id=?", (job_id,))}
 
     @app.post("/api/jobs/rescore")
     def jobs_rescore(s: dict = Depends(operator)) -> dict:
@@ -296,7 +342,7 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
     @app.get("/api/cover-letters/{cid}/docx")
     def cover_letter_download(cid: int, s: dict = Depends(viewer)) -> Response:
         from ..cover import cover_letter_docx, validate_cover_letter
-        row = db.one("SELECT content FROM cover_letters WHERE id=?", (cid,))
+        row = db.one("SELECT content FROM cover_letters WHERE owner_id=current_owner() AND id=?", (cid,))
         if not row:
             raise HTTPException(404, "not found")
         content = json.loads(row["content"])
@@ -368,7 +414,9 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
                 found = detect_provider(line) if "." in line else None
             if not found and line.lower().startswith(("http://", "https://")):
                 key = "scan:" + line[:1000]
-                if not db.one("SELECT 1 x FROM worker_jobs WHERE idem_key=?", (key,)):
+                owner_id = tenancy.owner_or_none()
+                stored_key = f"u{owner_id}:{key}" if owner_id is not None else key
+                if not db.one("SELECT 1 x FROM worker_jobs WHERE idem_key=?", (stored_key,)):
                     enqueue(db, "scan_careers", {"url": line[:2000]}, idem_key=key, max_attempts=1)
                     queued += 1
                 continue
@@ -444,10 +492,10 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
                 "pending_work": count("SELECT COUNT(*) n FROM worker_jobs WHERE status IN ('queued','running')"),
                 "sources": count("SELECT COUNT(*) n FROM job_sources"),
                 "open_jobs": count("SELECT COUNT(*) n FROM jobs WHERE status='open'"),
-                "good_matches": count("SELECT COUNT(*) n FROM job_scores s JOIN jobs j ON j.id=s.job_id "
+                "good_matches": count("SELECT COUNT(*) n FROM job_scores s JOIN jobs j ON j.id=s.job_id AND s.owner_id=current_owner() "
                                       "WHERE j.status='open' AND s.verdict IN ('strong','possible')"),
-                "awaiting_approval": count("SELECT COUNT(*) n FROM applications WHERE state='AWAITING_APPROVAL'"),
-                "verified_facts": count("SELECT COUNT(*) n FROM candidate_facts WHERE status='verified'"),
+                "awaiting_approval": count("SELECT COUNT(*) n FROM applications WHERE owner_id=current_owner() AND state='AWAITING_APPROVAL'"),
+                "verified_facts": count("SELECT COUNT(*) n FROM candidate_facts WHERE owner_id=current_owner() AND status='verified'"),
                 "prefs": get_prefs(db)}
 
     @app.patch("/api/sources/{sid}")
@@ -476,7 +524,7 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
     @app.get("/api/facts")
     def facts(status: str = "", s: dict = Depends(viewer)) -> list:
         rows = db.query("SELECT f.*, (SELECT COUNT(*) FROM fact_evidence e WHERE e.fact_id=f.id) AS evidence_count "
-                        "FROM candidate_facts f" + (" WHERE f.status=?" if status else "") + " ORDER BY f.kind, f.subject",
+                        "FROM candidate_facts f WHERE f.owner_id=current_owner()" + (" AND f.status=?" if status else "") + " ORDER BY f.kind, f.subject",
                         (status,) if status else ())
         return rows
 
@@ -500,9 +548,11 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
         status = body.get("status")
         if status not in ("proposed", "verified", "rejected"):
             raise HTTPException(400, "invalid status")
+        if not db.one("SELECT 1 FROM candidate_facts WHERE owner_id=current_owner() AND id=?", (fid,)):
+            raise HTTPException(404, "not found")
         if status == "verified" and not db.one("SELECT 1 x FROM fact_evidence WHERE fact_id=?", (fid,)):
             raise HTTPException(400, "attach evidence before verifying a fact")
-        db.execute("UPDATE candidate_facts SET status=?, verified_by=?, verified_at=? WHERE id=?",
+        db.execute("UPDATE candidate_facts SET status=?, verified_by=?, verified_at=? WHERE owner_id=current_owner() AND id=?",
                    (status, s["username"] if status == "verified" else None, now_iso() if status == "verified" else None, fid))
         db.audit(s["username"], "fact.status", "fact", fid, json.dumps({"status": status}))
         rescore_all(db)
@@ -512,17 +562,22 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
     def add_evidence(fid: int, body: dict, s: dict = Depends(operator)) -> dict:
         if not str(body.get("source", "")).strip():
             raise HTTPException(400, "source is required")
+        if not db.one("SELECT 1 FROM candidate_facts WHERE owner_id=current_owner() AND id=?", (fid,)):
+            raise HTTPException(404, "not found")
         db.execute("INSERT INTO fact_evidence (fact_id, source, quote, created_at) VALUES (?,?,?,?)",
                    (fid, str(body["source"])[:500], str(body.get("quote", ""))[:2000], now_iso()))
         return {"ok": True}
 
     @app.get("/api/facts/{fid}/evidence")
     def get_evidence(fid: int, s: dict = Depends(viewer)) -> list:
+        if not db.one("SELECT 1 FROM candidate_facts WHERE owner_id=current_owner() AND id=?", (fid,)):
+            raise HTTPException(404, "not found")
         return db.query("SELECT * FROM fact_evidence WHERE fact_id=?", (fid,))
 
     @app.delete("/api/facts/{fid}")
     def delete_fact(fid: int, s: dict = Depends(operator)) -> dict:
-        db.execute("DELETE FROM candidate_facts WHERE id=?", (fid,))
+        if not db.execute("DELETE FROM candidate_facts WHERE owner_id=current_owner() AND id=?", (fid,)):
+            raise HTTPException(404, "not found")
         db.audit(s["username"], "fact.delete", "fact", fid)
         return {"ok": True}
 
@@ -536,8 +591,7 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
         if unknown:
             raise HTTPException(400, f"unknown keys: {sorted(unknown)}")
         merged = {**DEFAULT_PREFS, **body}
-        db.execute("INSERT INTO settings VALUES ('matching.prefs',?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,"
-                   " updated_at=excluded.updated_at, updated_by=excluded.updated_by", (json.dumps(merged), now_iso(), s["username"]))
+        tenancy.put_setting(db, "matching.prefs", merged, s["username"])
         db.audit(s["username"], "prefs.update", "settings", "matching.prefs")
         return {"rescored": rescore_all(db)}
 
@@ -552,11 +606,11 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
 
     @app.get("/api/resumes")
     def resumes(s: dict = Depends(viewer)) -> list:
-        return db.query("SELECT id, job_id, title, valid, content_hash, created_at FROM resume_versions ORDER BY id DESC")
+        return db.query("SELECT id, job_id, title, valid, content_hash, created_at FROM resume_versions WHERE owner_id=current_owner() ORDER BY id DESC")
 
     @app.get("/api/resumes/{rid}")
     def resume_get(rid: int, s: dict = Depends(viewer)) -> dict:
-        row = db.one("SELECT * FROM resume_versions WHERE id=?", (rid,))
+        row = db.one("SELECT * FROM resume_versions WHERE owner_id=current_owner() AND id=?", (rid,))
         if not row:
             raise HTTPException(404, "not found")
         content = json.loads(row["content"])
@@ -565,8 +619,9 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
     @app.get("/api/applications")
     def applications(state: str = "", s: dict = Depends(viewer)) -> list:
         return db.query("SELECT a.*, j.title, j.company, j.url, j.apply_url, sc.score, sc.verdict FROM applications a "
-                        "JOIN jobs j ON j.id=a.job_id LEFT JOIN job_scores sc ON sc.job_id=a.job_id"
-                        + (" WHERE a.state=?" if state else "") + " ORDER BY a.updated_at DESC", (state,) if state else ())
+                        "JOIN jobs j ON j.id=a.job_id AND a.owner_id=current_owner() "
+                        "LEFT JOIN job_scores sc ON sc.job_id=a.job_id AND sc.owner_id=current_owner() "
+                        "WHERE 1=1" + (" AND a.state=?" if state else "") + " ORDER BY a.updated_at DESC", (state,) if state else ())
 
     @app.post("/api/applications")
     def app_create(body: dict, s: dict = Depends(operator)) -> dict:
@@ -577,7 +632,7 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
 
     @app.get("/api/applications/{aid}")
     def app_get(aid: int, s: dict = Depends(viewer)) -> dict:
-        row = db.one("SELECT * FROM applications WHERE id=?", (aid,))
+        row = db.one("SELECT * FROM applications WHERE owner_id=current_owner() AND id=?", (aid,))
         if not row:
             raise HTTPException(404, "not found")
         return {**row, "events": db.query("SELECT * FROM application_events WHERE application_id=? ORDER BY id", (aid,))}
@@ -588,6 +643,8 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
             return transition(db, aid, str(body.get("to", "")), s["username"], str(body.get("note", ""))[:1000],
                               body.get("resume_id"), body.get("evidence"))
         except TransitionError as exc:
+            if str(exc) in ("application not found", "resume not found"):
+                raise HTTPException(404, "not found")
             raise bad(exc)
 
     # ---------- queue & schedules ----------
@@ -972,12 +1029,32 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(404, str(exc))
 
+    def workspace_credential(name: str) -> bool:
+        return (name.startswith(("llm:", "api:", "mail:client_secret:")) or
+                name in {"cloud", "apollo", "cloud:service_key", "apollo:api_key", "linkedin:client_secret"} or
+                name.startswith("cloud:") or name.startswith("apollo:"))
+
+    def owns_credential(name: str, uid: int) -> bool:
+        parts = name.split(":")
+        return (name in {f"github:{uid}", f"linkedin:{uid}"} or
+                (len(parts) == 3 and parts[0] == "mail" and parts[1] != "client_secret" and parts[2] == str(uid)))
+
+    def check_credential_access(name: str, s: dict) -> None:
+        if s["role"] == "admin":
+            return
+        if workspace_credential(name) or not owns_credential(name, s["owner_id"]):
+            raise HTTPException(404, "not found")
+
     @app.get("/api/credentials")
-    def credentials(s: dict = Depends(admin)) -> list:
-        return vault.list()
+    def credentials(s: dict = Depends(viewer)) -> list:
+        items = vault.list()
+        if s["role"] == "admin" and not s.get("view_as"):
+            return items
+        return [item for item in items if not workspace_credential(item["name"]) and owns_credential(item["name"], s["owner_id"])]
 
     @app.put("/api/credentials/{name}")
-    def put_credential(name: str, body: dict, s: dict = Depends(admin)) -> dict:
+    def put_credential(name: str, body: dict, s: dict = Depends(viewer)) -> dict:
+        check_credential_access(name, s)
         secret = str(body.get("secret", ""))
         if not secret or len(name) > 100:
             raise HTTPException(400, "name and secret are required")
@@ -985,7 +1062,8 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
         return {"ok": True}
 
     @app.delete("/api/credentials/{name}")
-    def delete_credential(name: str, s: dict = Depends(admin)) -> dict:
+    def delete_credential(name: str, s: dict = Depends(viewer)) -> dict:
+        check_credential_access(name, s)
         vault.delete(name, s["username"])
         return {"ok": True}
 
@@ -1040,7 +1118,7 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
     # ---------- settings, users, audit, backups, exports ----------
     @app.get("/api/settings")
     def settings(s: dict = Depends(viewer)) -> list:
-        return db.query("SELECT key, value, updated_at, updated_by FROM settings ORDER BY key")
+        return db.query("SELECT key, value, updated_at, updated_by FROM settings WHERE key NOT IN ('matching.prefs','profile.name','autopilot.config','outreach.daily_cap','outreach.seeded','outreach.mail_user') ORDER BY key")
 
     @app.put("/api/settings/{key}")
     def put_setting(key: str, body: dict, s: dict = Depends(admin)) -> dict:
@@ -1115,7 +1193,7 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
     @app.get("/api/export/{what}.csv")
     def export_csv(what: str, s: dict = Depends(operator)):
         queries = {"jobs": "SELECT id, title, company, location, provider, status, url, posted_at FROM jobs",
-                   "applications": "SELECT a.id, j.title, j.company, a.state, a.approved_by, a.updated_at FROM applications a JOIN jobs j ON j.id=a.job_id"}
+                   "applications": "SELECT a.id, j.title, j.company, a.state, a.approved_by, a.updated_at FROM applications a JOIN jobs j ON j.id=a.job_id AND a.owner_id=current_owner()"}
         if what not in queries:
             raise HTTPException(404, "unknown export")
         rows = db.query(queries[what])
@@ -1168,8 +1246,10 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
         done = 0
         with db.tx() as conn:
             for fid in ids:
-                if conn.execute("SELECT 1 FROM fact_evidence WHERE fact_id=?", (fid,)).fetchone():
-                    done += conn.execute("UPDATE candidate_facts SET status='verified', verified_by=?, verified_at=? WHERE id=? AND status!='verified'",
+                if (conn.execute("SELECT 1 FROM candidate_facts WHERE owner_id=current_owner() AND id=?", (fid,)).fetchone()
+                        and conn.execute("SELECT 1 FROM fact_evidence WHERE fact_id=?", (fid,)).fetchone()):
+                    done += conn.execute("UPDATE candidate_facts SET status='verified', verified_by=?, verified_at=? "
+                                         "WHERE owner_id=current_owner() AND id=? AND status!='verified'",
                                          (s["username"], now_iso(), fid)).rowcount
             db.audit(s["username"], "fact.bulk_verify", "fact", "", json.dumps({"count": done}), conn)
         rescore_all(db)
@@ -1177,18 +1257,16 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
 
     @app.get("/api/profile")
     def profile(s: dict = Depends(viewer)) -> dict:
-        row = db.one("SELECT value FROM settings WHERE key='profile.name'")
-        return {"name": json.loads(row["value"]) if row else ""}
+        return {"name": tenancy.get_setting(db, "profile.name", "")}
 
     @app.put("/api/profile")
     def put_profile(body: dict, s: dict = Depends(operator)) -> dict:
-        db.execute("INSERT INTO settings VALUES ('profile.name',?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,"
-                   " updated_at=excluded.updated_at, updated_by=excluded.updated_by", (json.dumps(str(body.get("name", ""))[:120]), now_iso(), s["username"]))
+        tenancy.put_setting(db, "profile.name", str(body.get("name", ""))[:120], s["username"])
         return {"ok": True}
 
     @app.get("/api/autopilot")
     def autopilot_get(s: dict = Depends(viewer)) -> dict:
-        last = db.one("SELECT status, result, finished_at FROM worker_jobs WHERE kind='autopilot' ORDER BY id DESC LIMIT 1")
+        last = db.one("SELECT status, result, finished_at FROM worker_jobs WHERE kind='autopilot' AND owner_id=current_owner() ORDER BY id DESC LIMIT 1")
         sched = db.one("SELECT * FROM schedules WHERE kind='autopilot' LIMIT 1")
         return {"config": get_cfg(db), "last": last, "schedule": sched}
 
@@ -1196,8 +1274,7 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
     def autopilot_put(body: dict, s: dict = Depends(admin)) -> dict:
         cfg = {"min_score": max(40, min(100, int(body.get("min_score", 70)))), "max_per_run": max(1, min(50, int(body.get("max_per_run", 10)))),
                "auto_prepare": bool(body.get("auto_prepare", True))}
-        db.execute("INSERT INTO settings VALUES ('autopilot.config',?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,"
-                   " updated_at=excluded.updated_at, updated_by=excluded.updated_by", (json.dumps(cfg), now_iso(), s["username"]))
+        tenancy.put_setting(db, "autopilot.config", cfg, s["username"])
         db.audit(s["username"], "autopilot.config", "settings", "autopilot.config")
         if body.get("interval_minutes"):
             minutes = max(15, int(body["interval_minutes"]))
@@ -1239,11 +1316,13 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
             transition(db, aid, "SUBMITTING", s["username"], "user reports applying manually")
             return transition(db, aid, "SUBMITTED_UNVERIFIED", s["username"], "manual submission recorded by user", evidence=str(body.get("evidence") or "")[:2000] or None)
         except TransitionError as exc:
+            if str(exc) in ("application not found", "resume not found"):
+                raise HTTPException(404, "not found")
             raise bad(exc)
 
     @app.get("/api/resumes/{rid}/docx")
     def resume_download(rid: int, s: dict = Depends(viewer)) -> Response:
-        row = db.one("SELECT title, content FROM resume_versions WHERE id=?", (rid,))
+        row = db.one("SELECT title, content FROM resume_versions WHERE owner_id=current_owner() AND id=?", (rid,))
         if not row:
             raise HTTPException(404, "not found")
         safe = "".join(c for c in row["title"] if c.isalnum() or c in " -_")[:60].strip() or "resume"

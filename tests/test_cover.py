@@ -13,7 +13,7 @@ Latency Tracer | Python, PostgreSQL Jun 2025
 
 def _verified(db):
     import_resume(db, PROJECT_RESUME, "resume.txt", "t")
-    db.execute("UPDATE candidate_facts SET status='verified'")
+    db.execute("UPDATE candidate_facts SET status='verified' WHERE owner_id=current_owner()")
 
 
 def test_cover_letter_quotes_only_verified_facts(db):
@@ -35,7 +35,7 @@ def test_cover_letter_detects_tampering_and_unverified_facts(db):
     content = build_cover_letter(db, job)
     content["paragraphs"][0]["text"] = content["paragraphs"][0]["text"].replace("40%", "90%")
     assert {p["code"] for p in validate_cover_letter(db, content)["problems"]} == {"ungrounded_number"}
-    db.execute("UPDATE candidate_facts SET status='proposed'")
+    db.execute("UPDATE candidate_facts SET status='proposed' WHERE owner_id=current_owner()")
     empty = build_cover_letter(db, job)
     assert not validate_cover_letter(db, empty)["valid"]  # no verified facts: no claims, not valid
 

@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from . import tenancy
 from .util import now_iso
 
 MIGRATIONS: list[str] = [
@@ -195,6 +196,114 @@ MIGRATIONS: list[str] = [
         username TEXT NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (username, day, kind));
     """,
+    """
+    -- Per-user isolation (see tenancy.py). Existing shared rows are attributed from the audit log, else the first admin.
+    ALTER TABLE candidate_facts ADD COLUMN owner_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
+    ALTER TABLE resume_versions ADD COLUMN owner_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
+    ALTER TABLE cover_letters ADD COLUMN owner_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
+    ALTER TABLE contacts ADD COLUMN owner_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
+    ALTER TABLE enrichment_runs ADD COLUMN owner_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
+    ALTER TABLE research_runs ADD COLUMN owner_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
+    ALTER TABLE sequences ADD COLUMN owner_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
+    ALTER TABLE outreach ADD COLUMN owner_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
+    ALTER TABLE chat_messages ADD COLUMN owner_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
+    ALTER TABLE studio_builds ADD COLUMN owner_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
+    ALTER TABLE worker_jobs ADD COLUMN owner_id INTEGER;
+    ALTER TABLE sessions ADD COLUMN view_as INTEGER REFERENCES users(id) ON DELETE SET NULL;
+    CREATE TABLE job_scores_new (
+        owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+        score REAL NOT NULL, verdict TEXT NOT NULL, breakdown TEXT NOT NULL, formula_version TEXT NOT NULL, scored_at TEXT NOT NULL,
+        PRIMARY KEY (owner_id, job_id));
+    INSERT INTO job_scores_new SELECT (SELECT COALESCE((SELECT min(id) FROM users WHERE role='admin'), (SELECT min(id) FROM users))), job_id, score, verdict, breakdown, formula_version, scored_at FROM job_scores WHERE (SELECT COALESCE((SELECT min(id) FROM users WHERE role='admin'), (SELECT min(id) FROM users))) IS NOT NULL;
+    DROP TABLE job_scores;
+    ALTER TABLE job_scores_new RENAME TO job_scores;
+    CREATE INDEX idx_job_scores_job ON job_scores(job_id);
+    CREATE INDEX idx_job_scores_rank ON job_scores(owner_id, score DESC);
+    CREATE TABLE applications_new (
+        id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+        state TEXT NOT NULL, resume_id INTEGER REFERENCES resume_versions(id), approved_hash TEXT,
+        approved_by TEXT, approved_at TEXT, evidence TEXT, notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (owner_id, job_id));
+    INSERT INTO applications_new SELECT a.id, COALESCE(
+        (SELECT u.id FROM audit_events e JOIN users u ON u.username = e.actor COLLATE NOCASE WHERE e.action='application.create' AND e.entity_id = CAST(a.id AS TEXT) ORDER BY e.id LIMIT 1),
+        (SELECT u.id FROM users u WHERE u.username = a.approved_by COLLATE NOCASE), (SELECT COALESCE((SELECT min(id) FROM users WHERE role='admin'), (SELECT min(id) FROM users)))),
+        a.job_id, a.state, a.resume_id, a.approved_hash, a.approved_by, a.approved_at, a.evidence, a.notes, a.created_at, a.updated_at
+        FROM applications a WHERE (SELECT COALESCE((SELECT min(id) FROM users WHERE role='admin'), (SELECT min(id) FROM users))) IS NOT NULL;
+    DROP TABLE applications;
+    ALTER TABLE applications_new RENAME TO applications;
+    CREATE TABLE user_settings (
+        owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, key TEXT NOT NULL, value TEXT NOT NULL,
+        updated_at TEXT NOT NULL, updated_by TEXT, PRIMARY KEY (owner_id, key));
+    INSERT INTO user_settings SELECT COALESCE((SELECT u.id FROM users u WHERE u.username = s.updated_by COLLATE NOCASE), (SELECT COALESCE((SELECT min(id) FROM users WHERE role='admin'), (SELECT min(id) FROM users)))), s.key, s.value, s.updated_at, s.updated_by
+        FROM settings s WHERE s.key IN ('matching.prefs','profile.name','autopilot.config','outreach.daily_cap','outreach.seeded','outreach.mail_user')
+        AND (SELECT COALESCE((SELECT min(id) FROM users WHERE role='admin'), (SELECT min(id) FROM users))) IS NOT NULL;
+    DELETE FROM settings WHERE key IN ('matching.prefs','profile.name','autopilot.config','outreach.daily_cap','outreach.seeded','outreach.mail_user');
+    UPDATE candidate_facts SET owner_id = COALESCE(
+        (SELECT u.id FROM audit_events e JOIN users u ON u.username = e.actor COLLATE NOCASE
+            WHERE e.entity='fact' AND e.action IN ('fact.add','fact.confirm','fact.propose') AND e.entity_id = CAST(candidate_facts.id AS TEXT) ORDER BY e.id LIMIT 1),
+        (SELECT u.id FROM fact_evidence fe JOIN audit_events e ON e.action IN ('profile.import','profile.ai_import')
+            AND e.entity_id <> '' AND (e.entity_id = fe.source OR e.entity_id = substr(fe.source, 1, 100))
+            JOIN users u ON u.username = e.actor COLLATE NOCASE WHERE fe.fact_id = candidate_facts.id
+            ORDER BY abs(julianday(e.at) - (SELECT julianday(f2.created_at) FROM candidate_facts f2 WHERE f2.id = fe.fact_id)) LIMIT 1),
+        (SELECT u.id FROM users u WHERE u.username = candidate_facts.verified_by COLLATE NOCASE), (SELECT COALESCE((SELECT min(id) FROM users WHERE role='admin'), (SELECT min(id) FROM users))));
+    UPDATE studio_builds SET owner_id = COALESCE((SELECT u.id FROM users u WHERE u.username = studio_builds.created_by COLLATE NOCASE), (SELECT COALESCE((SELECT min(id) FROM users WHERE role='admin'), (SELECT min(id) FROM users))));
+    UPDATE resume_versions SET owner_id = COALESCE(
+        (SELECT u.id FROM audit_events e JOIN users u ON u.username = e.actor COLLATE NOCASE WHERE e.action='resume.save' AND e.entity_id = CAST(resume_versions.id AS TEXT) ORDER BY e.id LIMIT 1),
+        (SELECT b.owner_id FROM studio_versions v JOIN studio_builds b ON b.id = v.build_id WHERE v.resume_id = resume_versions.id LIMIT 1),
+        (SELECT b.owner_id FROM studio_builds b WHERE b.resume_id = resume_versions.id LIMIT 1),
+        (SELECT a.owner_id FROM applications a WHERE a.resume_id = resume_versions.id LIMIT 1), (SELECT COALESCE((SELECT min(id) FROM users WHERE role='admin'), (SELECT min(id) FROM users))));
+    UPDATE cover_letters SET owner_id = COALESCE(
+        (SELECT u.id FROM audit_events e JOIN users u ON u.username = e.actor COLLATE NOCASE WHERE e.action='cover_letter.save' AND e.entity_id = CAST(cover_letters.id AS TEXT) ORDER BY e.id LIMIT 1),
+        (SELECT COALESCE((SELECT min(id) FROM users WHERE role='admin'), (SELECT min(id) FROM users))));
+    UPDATE research_runs SET owner_id = COALESCE((SELECT u.id FROM users u WHERE u.username = research_runs.created_by COLLATE NOCASE), (SELECT COALESCE((SELECT min(id) FROM users WHERE role='admin'), (SELECT min(id) FROM users))));
+    UPDATE contacts SET owner_id = (SELECT COALESCE((SELECT min(id) FROM users WHERE role='admin'), (SELECT min(id) FROM users)));
+    UPDATE sequences SET owner_id = (SELECT COALESCE((SELECT min(id) FROM users WHERE role='admin'), (SELECT min(id) FROM users)));
+    UPDATE chat_messages SET owner_id = (SELECT COALESCE((SELECT min(id) FROM users WHERE role='admin'), (SELECT min(id) FROM users)));
+    UPDATE outreach SET owner_id = COALESCE((SELECT c.owner_id FROM contacts c WHERE c.id = outreach.contact_id), (SELECT COALESCE((SELECT min(id) FROM users WHERE role='admin'), (SELECT min(id) FROM users))));
+    UPDATE enrichment_runs SET owner_id = COALESCE((SELECT c.owner_id FROM contacts c WHERE c.id = enrichment_runs.contact_id), (SELECT COALESCE((SELECT min(id) FROM users WHERE role='admin'), (SELECT min(id) FROM users))));
+    DROP INDEX IF EXISTS idx_contacts_email;
+    CREATE UNIQUE INDEX idx_contacts_email ON contacts(owner_id, lower(email)) WHERE email <> '';
+    CREATE INDEX IF NOT EXISTS idx_candidate_facts_owner ON candidate_facts(owner_id);
+    CREATE INDEX IF NOT EXISTS idx_resume_versions_owner ON resume_versions(owner_id);
+    CREATE INDEX IF NOT EXISTS idx_cover_letters_owner ON cover_letters(owner_id);
+    CREATE INDEX IF NOT EXISTS idx_contacts_owner ON contacts(owner_id);
+    CREATE INDEX IF NOT EXISTS idx_enrichment_runs_owner ON enrichment_runs(owner_id);
+    CREATE INDEX IF NOT EXISTS idx_research_runs_owner ON research_runs(owner_id);
+    CREATE INDEX IF NOT EXISTS idx_sequences_owner ON sequences(owner_id);
+    CREATE INDEX IF NOT EXISTS idx_outreach_owner ON outreach(owner_id);
+    CREATE INDEX IF NOT EXISTS idx_chat_messages_owner ON chat_messages(owner_id);
+    CREATE INDEX IF NOT EXISTS idx_studio_builds_owner ON studio_builds(owner_id);
+    CREATE INDEX IF NOT EXISTS idx_job_scores_owner ON job_scores(owner_id);
+    CREATE INDEX IF NOT EXISTS idx_applications_owner ON applications(owner_id);
+    CREATE INDEX IF NOT EXISTS idx_user_settings_owner ON user_settings(owner_id);
+    CREATE TRIGGER candidate_facts_owner_fill AFTER INSERT ON candidate_facts WHEN NEW.owner_id IS NULL BEGIN UPDATE candidate_facts SET owner_id = current_owner() WHERE rowid = NEW.rowid; END;
+    CREATE TRIGGER resume_versions_owner_fill AFTER INSERT ON resume_versions WHEN NEW.owner_id IS NULL BEGIN UPDATE resume_versions SET owner_id = current_owner() WHERE rowid = NEW.rowid; END;
+    CREATE TRIGGER cover_letters_owner_fill AFTER INSERT ON cover_letters WHEN NEW.owner_id IS NULL BEGIN UPDATE cover_letters SET owner_id = current_owner() WHERE rowid = NEW.rowid; END;
+    CREATE TRIGGER contacts_owner_fill AFTER INSERT ON contacts WHEN NEW.owner_id IS NULL BEGIN UPDATE contacts SET owner_id = current_owner() WHERE rowid = NEW.rowid; END;
+    CREATE TRIGGER enrichment_runs_owner_fill AFTER INSERT ON enrichment_runs WHEN NEW.owner_id IS NULL BEGIN UPDATE enrichment_runs SET owner_id = current_owner() WHERE rowid = NEW.rowid; END;
+    CREATE TRIGGER research_runs_owner_fill AFTER INSERT ON research_runs WHEN NEW.owner_id IS NULL BEGIN UPDATE research_runs SET owner_id = current_owner() WHERE rowid = NEW.rowid; END;
+    CREATE TRIGGER sequences_owner_fill AFTER INSERT ON sequences WHEN NEW.owner_id IS NULL BEGIN UPDATE sequences SET owner_id = current_owner() WHERE rowid = NEW.rowid; END;
+    CREATE TRIGGER outreach_owner_fill AFTER INSERT ON outreach WHEN NEW.owner_id IS NULL BEGIN UPDATE outreach SET owner_id = current_owner() WHERE rowid = NEW.rowid; END;
+    CREATE TRIGGER chat_messages_owner_fill AFTER INSERT ON chat_messages WHEN NEW.owner_id IS NULL BEGIN UPDATE chat_messages SET owner_id = current_owner() WHERE rowid = NEW.rowid; END;
+    CREATE TRIGGER studio_builds_owner_fill AFTER INSERT ON studio_builds WHEN NEW.owner_id IS NULL BEGIN UPDATE studio_builds SET owner_id = current_owner() WHERE rowid = NEW.rowid; END;
+    CREATE TRIGGER job_scores_owner_required BEFORE INSERT ON job_scores WHEN NEW.owner_id IS NULL BEGIN SELECT RAISE(ABORT, 'owner_id required'); END;
+    CREATE TRIGGER applications_owner_required BEFORE INSERT ON applications WHEN NEW.owner_id IS NULL BEGIN SELECT RAISE(ABORT, 'owner_id required'); END;
+    CREATE TRIGGER user_settings_owner_required BEFORE INSERT ON user_settings WHEN NEW.owner_id IS NULL BEGIN SELECT RAISE(ABORT, 'owner_id required'); END;
+    CREATE TRIGGER candidate_facts_owner_lock BEFORE UPDATE OF owner_id ON candidate_facts WHEN OLD.owner_id IS NOT NULL AND NEW.owner_id IS NOT OLD.owner_id BEGIN SELECT RAISE(ABORT, 'owner_id cannot change'); END;
+    CREATE TRIGGER resume_versions_owner_lock BEFORE UPDATE OF owner_id ON resume_versions WHEN OLD.owner_id IS NOT NULL AND NEW.owner_id IS NOT OLD.owner_id BEGIN SELECT RAISE(ABORT, 'owner_id cannot change'); END;
+    CREATE TRIGGER cover_letters_owner_lock BEFORE UPDATE OF owner_id ON cover_letters WHEN OLD.owner_id IS NOT NULL AND NEW.owner_id IS NOT OLD.owner_id BEGIN SELECT RAISE(ABORT, 'owner_id cannot change'); END;
+    CREATE TRIGGER contacts_owner_lock BEFORE UPDATE OF owner_id ON contacts WHEN OLD.owner_id IS NOT NULL AND NEW.owner_id IS NOT OLD.owner_id BEGIN SELECT RAISE(ABORT, 'owner_id cannot change'); END;
+    CREATE TRIGGER enrichment_runs_owner_lock BEFORE UPDATE OF owner_id ON enrichment_runs WHEN OLD.owner_id IS NOT NULL AND NEW.owner_id IS NOT OLD.owner_id BEGIN SELECT RAISE(ABORT, 'owner_id cannot change'); END;
+    CREATE TRIGGER research_runs_owner_lock BEFORE UPDATE OF owner_id ON research_runs WHEN OLD.owner_id IS NOT NULL AND NEW.owner_id IS NOT OLD.owner_id BEGIN SELECT RAISE(ABORT, 'owner_id cannot change'); END;
+    CREATE TRIGGER sequences_owner_lock BEFORE UPDATE OF owner_id ON sequences WHEN OLD.owner_id IS NOT NULL AND NEW.owner_id IS NOT OLD.owner_id BEGIN SELECT RAISE(ABORT, 'owner_id cannot change'); END;
+    CREATE TRIGGER outreach_owner_lock BEFORE UPDATE OF owner_id ON outreach WHEN OLD.owner_id IS NOT NULL AND NEW.owner_id IS NOT OLD.owner_id BEGIN SELECT RAISE(ABORT, 'owner_id cannot change'); END;
+    CREATE TRIGGER chat_messages_owner_lock BEFORE UPDATE OF owner_id ON chat_messages WHEN OLD.owner_id IS NOT NULL AND NEW.owner_id IS NOT OLD.owner_id BEGIN SELECT RAISE(ABORT, 'owner_id cannot change'); END;
+    CREATE TRIGGER studio_builds_owner_lock BEFORE UPDATE OF owner_id ON studio_builds WHEN OLD.owner_id IS NOT NULL AND NEW.owner_id IS NOT OLD.owner_id BEGIN SELECT RAISE(ABORT, 'owner_id cannot change'); END;
+    CREATE TRIGGER job_scores_owner_lock BEFORE UPDATE OF owner_id ON job_scores WHEN OLD.owner_id IS NOT NULL AND NEW.owner_id IS NOT OLD.owner_id BEGIN SELECT RAISE(ABORT, 'owner_id cannot change'); END;
+    CREATE TRIGGER applications_owner_lock BEFORE UPDATE OF owner_id ON applications WHEN OLD.owner_id IS NOT NULL AND NEW.owner_id IS NOT OLD.owner_id BEGIN SELECT RAISE(ABORT, 'owner_id cannot change'); END;
+    CREATE TRIGGER user_settings_owner_lock BEFORE UPDATE OF owner_id ON user_settings WHEN OLD.owner_id IS NOT NULL AND NEW.owner_id IS NOT OLD.owner_id BEGIN SELECT RAISE(ABORT, 'owner_id cannot change'); END;
+    """,
 ]
 
 
@@ -206,6 +315,7 @@ def connect(path: Path | str, readonly: bool = False) -> sqlite3.Connection:
         conn = sqlite3.connect(str(path), timeout=10, isolation_level=None)
         conn.execute("PRAGMA journal_mode=WAL")
     conn.row_factory = sqlite3.Row
+    tenancy.register(conn)
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=10000")
     return conn
@@ -215,11 +325,17 @@ def migrate(path: Path | str) -> int:
     conn = connect(path)
     try:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
+        # Table rebuilds need foreign keys off (SQLite's documented ALTER procedure); integrity is checked before commit.
+        conn.execute("PRAGMA foreign_keys=OFF")
         for index, script in enumerate(MIGRATIONS[version:], start=version):
             conn.execute("BEGIN IMMEDIATE")
             try:
+                before = {tuple(r) for r in conn.execute("PRAGMA foreign_key_check").fetchall()}
                 for statement in _split(script):
                     conn.execute(statement)
+                broken = [r for r in conn.execute("PRAGMA foreign_key_check").fetchall() if tuple(r) not in before]
+                if broken:
+                    raise sqlite3.IntegrityError(f"migration {index + 1} broke {len(broken)} foreign key(s): {[tuple(r) for r in broken[:5]]}")
                 conn.execute(f"PRAGMA user_version={index + 1}")
                 conn.execute("COMMIT")
             except Exception:

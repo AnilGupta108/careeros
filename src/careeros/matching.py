@@ -7,6 +7,7 @@ from functools import lru_cache
 from .db import Database
 from .fx import convert, get_rates
 from .util import now_iso
+from . import tenancy
 
 FORMULA_VERSION = "2"
 
@@ -209,13 +210,12 @@ def score_job(job: dict, verified_skills: dict[str, str], prefs: dict, fx: dict 
 
 
 def verified_skill_levels(db: Database) -> dict[str, str]:
-    rows = db.query("SELECT subject, level FROM candidate_facts WHERE kind='skill' AND status='verified'")
+    rows = db.query("SELECT subject, level FROM candidate_facts WHERE owner_id=current_owner() AND kind='skill' AND status='verified'")
     return {r["subject"]: r["level"] for r in rows}
 
 
 def get_prefs(db: Database) -> dict:
-    row = db.one("SELECT value FROM settings WHERE key='matching.prefs'")
-    return json.loads(row["value"]) if row else dict(DEFAULT_PREFS)
+    return tenancy.get_setting(db, "matching.prefs", dict(DEFAULT_PREFS))
 
 
 def rescore_all(db: Database) -> int:
@@ -226,7 +226,8 @@ def rescore_all(db: Database) -> int:
     with db.tx() as conn:
         for job in jobs:
             result = score_job(job, skills, prefs, fx)
-            conn.execute("INSERT INTO job_scores VALUES (?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET score=excluded.score,"
+            conn.execute("INSERT INTO job_scores (owner_id,job_id,score,verdict,breakdown,formula_version,scored_at) "
+                         "VALUES (current_owner(),?,?,?,?,?,?) ON CONFLICT(owner_id,job_id) DO UPDATE SET score=excluded.score,"
                          " verdict=excluded.verdict, breakdown=excluded.breakdown, formula_version=excluded.formula_version,"
                          " scored_at=excluded.scored_at",
                          (job["id"], result["score"], result["verdict"], json.dumps(result), FORMULA_VERSION, now_iso()))

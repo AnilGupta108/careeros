@@ -99,6 +99,10 @@ def test_bulk_import_queues_careers_pages_and_worker_adds_sources(client, monkey
     monkeypatch.setattr("careeros.api.app.rescore_all", lambda _db: calls.append("rescore") or 0)
     monkeypatch.setattr("careeros.api.app.prepare_matches", lambda _db: calls.append("prepare") or {"prepared": [], "failed": []})
     db = client.app.state.db
+    fact = client.post("/api/facts", json={"kind": "skill", "subject": "Python", "evidence_source": "resume.txt",
+                                           "evidence_quote": "Python"}).json()["id"]
+    assert client.post(f"/api/facts/{fact}/status", json={"status": "verified"}).status_code == 200
+    calls.clear()
     while run_one(db, make_handlers()):
         pass
     assert {(s["provider"], s["tenant"]) for s in client.get("/api/sources").json()} == {("lever", "direct"), ("ashby", "example")}

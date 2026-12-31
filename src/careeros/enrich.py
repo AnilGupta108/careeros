@@ -212,13 +212,13 @@ def provider_local(db: Database, name: str, company: str, domain: str, exclude_i
                 out["domain"] = domain
                 break
         if not domain:
-            row = db.one("SELECT company_domain FROM contacts WHERE lower(company)=lower(?) AND company_domain<>'' LIMIT 1",
+            row = db.one("SELECT company_domain FROM contacts WHERE owner_id=current_owner() AND lower(company)=lower(?) AND company_domain<>'' LIMIT 1",
                          (company,))
             out["domain"] = domain = (row or {}).get("company_domain", "")
     if not domain:
         return out
     first, last = split_name(name)
-    for c in db.query("SELECT id, name, email, email_status, email_source FROM contacts WHERE company_domain=? AND email<>''",
+    for c in db.query("SELECT id, name, email, email_status, email_source FROM contacts WHERE owner_id=current_owner() AND company_domain=? AND email<>''",
                       (domain,)):
         if c["id"] == exclude_id:
             continue
@@ -382,7 +382,7 @@ def find_email(db: Database, vault: Vault | None, name: str, domain: str = "", c
 
 
 def waterfall_contact(db: Database, vault: Vault | None, contact_id: int, actor: str = "system", **kw) -> dict:
-    contact = db.one("SELECT * FROM contacts WHERE id=?", (contact_id,))
+    contact = db.one("SELECT * FROM contacts WHERE id=? AND owner_id=current_owner()", (contact_id,))
     if not contact:
         raise LookupError("contact not found")
     if contact["email"] and contact["email_status"] == "confirmed":
@@ -399,7 +399,7 @@ def waterfall_contact(db: Database, vault: Vault | None, contact_id: int, actor:
         try:
             db.execute("UPDATE contacts SET email=?, email_status=?, email_source=?, "
                        "company_domain=CASE WHEN company_domain='' THEN ? ELSE company_domain END, updated_at=? "
-                       "WHERE id=?", (res["email"], res["status"], res["source"], res["company"].get("domain", ""),
+                       "WHERE id=? AND owner_id=current_owner()", (res["email"], res["status"], res["source"], res["company"].get("domain", ""),
                                       now_iso(), contact_id))
             applied = True
         except sqlite3.IntegrityError:

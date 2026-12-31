@@ -9,8 +9,8 @@ from .discovery import adapters
 from .discovery.adapters import SEARCH_PROVIDERS, valid_tenant
 from .discovery.careers import probe_slug, register_sources, scan_into_sources
 from .matching import get_prefs
-from .util import now_iso
 from .worker import enqueue
+from . import tenancy
 
 MAX_COMPANIES = 100
 CURRENCIES = {"INR", "USD", "EUR", "GBP", "CAD", "AUD", "SGD", "AED", "JPY", "CHF"}
@@ -43,9 +43,7 @@ def scan_company(db: Database, name: str) -> dict:
 
 
 def _save(db: Database, key: str, value: dict, actor: str) -> None:
-    db.execute("INSERT INTO settings (key, value, updated_at, updated_by) VALUES (?,?,?,?) ON CONFLICT(key) DO UPDATE SET "
-               "value=excluded.value, updated_at=excluded.updated_at, updated_by=excluded.updated_by",
-               (key, json.dumps(value), now_iso(), actor))
+    tenancy.put_setting(db, key, value, actor)
 
 
 ROLE_WORDS = {"developer", "engineer", "senior", "junior", "sr", "jr", "lead", "staff", "principal", "intern",

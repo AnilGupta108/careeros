@@ -5,6 +5,7 @@ import pytest
 from careeros.discovery.adapters import _annual
 from careeros.fx import convert, get_rates
 from careeros.hunt import slug_candidates, start_hunt
+from careeros.tenancy import get_setting
 from careeros.matching import required_years, score_job
 
 from test_core import client, db  # noqa: F401
@@ -76,10 +77,10 @@ def test_hunt_sets_preferences_sources_and_queues_company_scans(db, monkeypatch)
     out = start_hunt(db, {"companies": "Airbnb, GitLab\nAirbnb", "role": "Python Developer", "location": "India",
                           "experience_years": 2, "salary_min": 1200000, "salary_currency": "inr"}, "me")
     assert out["companies_queued"] == 2 and len(out["searches"]) == 4
-    prefs = json.loads(db.one("SELECT value FROM settings WHERE key='matching.prefs'")["value"])
+    prefs = get_setting(db, "matching.prefs")
     assert prefs["target_titles"] == ["Python Developer"] and prefs["locations"] == ["India"]
     assert prefs["salary_floor"] == 1200000 and prefs["salary_currency"] == "INR" and prefs["experience_years"] == 2
-    assert json.loads(db.one("SELECT value FROM settings WHERE key='autopilot.config'")["value"])["auto_prepare"] is True
+    assert get_setting(db, "autopilot.config")["auto_prepare"] is True
     sources = {(s["provider"], s["tenant"]) for s in db.query("SELECT provider, tenant FROM job_sources")}
     assert sources == {("himalayas", "Python Developer@India"), ("jobicy", "Python@india"),
                        ("remotive", "Python Developer"), ("remoteok", "Python Developer@India")}

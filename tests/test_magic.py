@@ -1,3 +1,4 @@
+from careeros import tenancy
 from careeros.autopilot import autopilot, prepare, tailor
 from careeros.profile import extract, import_resume
 from careeros.resume import validate_resume
@@ -77,7 +78,7 @@ Bachelor of Technology in Computer Engineering
 
 
 def verify_all(db):
-    db.execute("UPDATE candidate_facts SET status='verified'")
+    db.execute("UPDATE candidate_facts SET status='verified' WHERE owner_id=current_owner()")
 
 
 def test_import_is_idempotent_and_proposed_only(db):
@@ -91,7 +92,7 @@ def test_resume_headline_requires_verified_evidence(db):
     name = db.one("SELECT id FROM candidate_facts WHERE kind='contact' AND subject='Name: Jane Doe'")["id"]
     content = {"headline": "Jane Doe", "headline_fact_ids": [name]}
     assert not validate_resume(db, content)["valid"]
-    db.execute("UPDATE candidate_facts SET status='verified' WHERE id=?", (name,))
+    db.execute("UPDATE candidate_facts SET status='verified' WHERE owner_id=current_owner() AND id=?", (name,))
     assert validate_resume(db, content)["valid"]
 
 
@@ -112,8 +113,8 @@ def test_autopilot_prepares_but_never_approves(db, monkeypatch):
     import_resume(db, RESUME, "resume.txt", "t")
     verify_all(db)
     add_job(db, "7", title="Python Engineer", description="Python, SQL, Docker")
-    db.execute("INSERT INTO settings VALUES ('matching.prefs','{\"target_titles\":[\"python engineer\"]}','x','t')")
-    db.execute("INSERT INTO settings VALUES ('autopilot.config','{\"min_score\":50}','x','t')")
+    tenancy.put_setting(db, "matching.prefs", {"target_titles": ["python engineer"]}, "t")
+    tenancy.put_setting(db, "autopilot.config", {"min_score": 50}, "t")
     result = autopilot(db, {})
     assert result["prepared"], result
     assert {a["state"] for a in db.query("SELECT state FROM applications")} == {"AWAITING_APPROVAL"}

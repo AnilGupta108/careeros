@@ -91,3 +91,4 @@ Add one line per change under this heading.
 - 2026-12-30: Appearance & device settings page (theme, mode, density, accessibility, presets).
 - 2026-12-31: Resume Studio (Profile → Resume Studio): tailored resumes from verified facts, ATS score, one-click suggestions, 6 templates, PDF/Word/TXT, recruiter view, versions, plans. New dependency `reportlab`.
 - 2026-12-31: Resume Studio "Fix everything → 90+": one-click apply of all suggestions plus attested confirmation of missing skills; reaches 90–100 only when your confirmed skills cover the posting.
+- 2026-12-31: Per-user data isolation: each account sees only its own profile facts, resumes, Studio builds, applications, scores, contacts, outreach, chat and preferences. Admin "View as" (Users page) is read-only and audited. Jobs, sources, AI/cloud keys stay shared and admin-managed. Database migration 9 runs automatically on deploy.

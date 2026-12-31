@@ -12,7 +12,7 @@ from .matching import display
 
 def resume_docx(db: Database, content: dict) -> bytes:
     """Single-column, plain-style DOCX (no tables or text boxes) for ATS-friendly parsing."""
-    facts = {f["id"]: f for f in db.query("SELECT id, subject FROM candidate_facts")}
+    facts = {f["id"]: f for f in db.query("SELECT id, subject FROM candidate_facts WHERE owner_id=current_owner()")}
     doc = Document()
     normal = doc.styles["Normal"]
     normal.font.name, normal.font.size = "Calibri", Pt(11)

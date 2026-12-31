@@ -24,7 +24,7 @@ GROUNDED = ("Only state facts about the candidate that appear in <facts>. Never 
 
 
 def facts_context(db: Database, limit: int = 80) -> str:
-    rows = db.query("SELECT id, kind, subject, body, start_date, end_date FROM candidate_facts WHERE status='verified' "
+    rows = db.query("SELECT id, kind, subject, body, start_date, end_date FROM candidate_facts WHERE owner_id=current_owner() AND status='verified' "
                     "ORDER BY CASE kind WHEN 'experience' THEN 0 WHEN 'project' THEN 1 WHEN 'skill' THEN 2 ELSE 3 END, id "
                     "LIMIT ?", (limit,))
     lines = []
@@ -185,7 +185,7 @@ def linkedin_optimize(db: Database, vault, target_role: str = "") -> dict:
     user = f"<facts>\n{facts}\n</facts>\nTarget role: {_one_line(target_role, 200) or 'not stated'}"
     raw, out = complete_json(db, vault, system, user, purpose="linkedin_optimize")
     verified_skills = {canon(r["subject"]): r["subject"] for r in
-                       db.query("SELECT subject FROM candidate_facts WHERE kind='skill' AND status='verified'")}
+                       db.query("SELECT subject FROM candidate_facts WHERE owner_id=current_owner() AND kind='skill' AND status='verified'")}
     skills, dropped = [], []
     for s in raw.get("skills") or []:
         name = _one_line(s, 60)
@@ -197,7 +197,7 @@ def linkedin_optimize(db: Database, vault, target_role: str = "") -> dict:
         else:
             dropped.append(name)
     experience_ids = {r["id"]: r["subject"] for r in
-                      db.query("SELECT id, subject FROM candidate_facts WHERE kind='experience' AND status='verified'")}
+                      db.query("SELECT id, subject FROM candidate_facts WHERE owner_id=current_owner() AND kind='experience' AND status='verified'")}
     experience = []
     for e in raw.get("experience") or []:
         try:

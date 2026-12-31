@@ -4,6 +4,7 @@ import sqlite3
 import pytest
 from fastapi.testclient import TestClient
 
+from careeros import tenancy
 from careeros.api.app import create_app
 from careeros.applications import TransitionError, create_application, transition
 from careeros.config import Config
@@ -21,7 +22,11 @@ PW = "correct horse battery"
 
 @pytest.fixture()
 def db(tmp_path):
-    return Database(tmp_path / "t.db")
+    """A database with one owner account; personal data written directly by a test belongs to it."""
+    d = Database(tmp_path / "t.db")
+    uid = d.execute("INSERT INTO users (username, password_hash, role, created_at) VALUES ('owner','x','admin','x')")
+    with tenancy.as_owner(uid):
+        yield d
 
 
 @pytest.fixture()
@@ -31,7 +36,8 @@ def client(tmp_path):
         c.post("/api/setup", json={"username": "admin", "password": PW})
         r = c.post("/api/login", json={"username": "admin", "password": PW})
         c.headers["X-CSRF-Token"] = r.json()["csrf"]
-        yield c
+        with tenancy.as_owner(r.json()["user"]["id"]):
+            yield c
 
 
 def add_job(db, ext="1", **kw):
@@ -93,15 +99,19 @@ def test_project_fact_migration_preserves_existing_evidence(tmp_path):
 
     assert migrate(path) == len(MIGRATIONS)
     conn = connect(path)
-    try:
-        evidence = conn.execute("SELECT source, quote FROM fact_evidence WHERE fact_id=?", (fact_id,)).fetchone()
-        assert tuple(evidence) == ("resume.txt", "Python")
-        project_id = conn.execute(
-            "INSERT INTO candidate_facts (kind, subject, level, created_at) VALUES ('project','Project Alpha','project','now')"
-        ).lastrowid
-        assert conn.execute("SELECT kind FROM candidate_facts WHERE id=?", (project_id,)).fetchone()["kind"] == "project"
-    finally:
-        conn.close()
+    user_id = conn.execute("INSERT INTO users (username, password_hash, role, created_at) VALUES ('owner','x','admin','x')").lastrowid
+    conn.close()
+    with tenancy.as_owner(user_id):
+        conn = connect(path)
+        try:
+            evidence = conn.execute("SELECT source, quote FROM fact_evidence WHERE fact_id=?", (fact_id,)).fetchone()
+            assert tuple(evidence) == ("resume.txt", "Python")
+            project_id = conn.execute(
+                "INSERT INTO candidate_facts (kind, subject, level, created_at) VALUES ('project','Project Alpha','project','now')"
+            ).lastrowid
+            assert conn.execute("SELECT kind FROM candidate_facts WHERE id=?", (project_id,)).fetchone()["kind"] == "project"
+        finally:
+            conn.close()
 
 
 def test_project_fact_can_be_added_through_api(client):
@@ -288,3 +298,105 @@ def test_bundled_fonts_served_and_licensed(client):
         assert r.headers["content-type"] == "font/woff2"
         assert r.content[:4] == b"wOF2"
     assert "SIL Open Font License" in client.get("/static/fonts/LICENSE-Geist.txt").text
+
+
+def test_api_personal_data_is_isolated_between_users(client):
+    db = client.app.state.db
+    owner_id = client.get("/api/me").json()["user"]["id"]
+    created = client.post("/api/facts", json={
+        "kind": "skill", "subject": "Python", "body": "Backend development", "level": "role",
+        "evidence_source": "resume.txt", "evidence_quote": "Python backend development",
+    })
+    fact_id = created.json()["id"]
+    assert client.post(f"/api/facts/{fact_id}/status", json={"status": "verified"}).status_code == 200
+    with tenancy.as_owner(owner_id):
+        job = add_job(db, "isolation")
+        assert client.post("/api/jobs/rescore").status_code == 200
+    app_id = client.post("/api/applications", json={"job_id": job["id"]}).json()["id"]
+    resume = client.post("/api/resumes", json={"title": "Private resume", "content": {"skills": [fact_id]}})
+    assert resume.status_code == 200
+    resume_id = resume.json()["id"]
+    prefs = {"target_titles": ["Private role"], "locations": [], "remote_ok": True,
+             "salary_floor": None, "exclude_terms": [], "exclude_companies": [], "weights": {}}
+    assert client.put("/api/prefs", json=prefs).status_code == 200
+
+    Auth(db).create_user("second", PW, "operator")
+    with TestClient(client.app, base_url="http://testserver") as other:
+        login = other.post("/api/login", json={"username": "second", "password": PW})
+        other.headers["X-CSRF-Token"] = login.json()["csrf"]
+        assert other.get("/api/facts").json() == []
+        assert other.get("/api/applications").json() == []
+        assert other.get("/api/resumes").json() == []
+        assert other.get("/api/jobs/" + str(job["id"])).json()["score"] is None
+        assert other.get("/api/jobs/" + str(job["id"])).json()["application"] is None
+        assert other.get("/api/prefs").json()["target_titles"] == []
+        assert other.get(f"/api/applications/{app_id}").status_code == 404
+        assert other.get(f"/api/resumes/{resume_id}").status_code == 404
+        assert other.get(f"/api/resumes/{resume_id}/docx").status_code == 404
+        assert other.post(f"/api/facts/{fact_id}/status", json={"status": "rejected"}).status_code == 404
+        assert other.post(f"/api/applications/{app_id}/transition", json={"to": "SKIPPED"}).status_code == 404
+
+
+def test_user_settings_scores_and_applications_have_distinct_owners(db):
+    owner_id = db.one("SELECT id FROM users WHERE username='owner'")["id"]
+    second_id = Auth(db).create_user("second", PW, "operator")
+    job = add_job(db, "owner-specific-score", description="Python, SQL, and Go backend role")
+    from careeros.applications import create_application
+    from careeros.matching import rescore_all
+
+    first_fact = fact(db, "skill", "Python")
+    tenancy.put_setting(db, "matching.prefs", {"target_titles": ["First"]}, "owner")
+    first_app = create_application(db, job["id"], "owner")
+    rescore_all(db)
+    with tenancy.as_owner(second_id):
+        second_fact = fact(db, "skill", "Go")
+        tenancy.put_setting(db, "matching.prefs", {"target_titles": ["Second"]}, "second")
+        second_app = create_application(db, job["id"], "second")
+        rescore_all(db)
+        assert tenancy.get_setting(db, "matching.prefs")["target_titles"] == ["Second"]
+        assert [row["subject"] for row in db.query("SELECT subject FROM candidate_facts WHERE owner_id=current_owner()")] == ["Go"]
+        assert db.one("SELECT id FROM applications WHERE owner_id=current_owner() AND id=?", (first_app["id"],)) is None
+    assert first_fact != second_fact
+    assert first_app["id"] != second_app["id"]
+    assert tenancy.get_setting(db, "matching.prefs")["target_titles"] == ["First"]
+    rows = db.query("SELECT owner_id, job_id, breakdown FROM job_scores WHERE job_id=? ORDER BY owner_id", (job["id"],))
+    assert [row["owner_id"] for row in rows] == [owner_id, second_id]
+    assert "python" in json.loads(rows[0]["breakdown"])["parts"][0]["evidence"]
+    assert "go" in json.loads(rows[1]["breakdown"])["parts"][0]["evidence"]
+
+
+def test_scheduled_rescore_runs_for_each_active_owner(db):
+    owner_id = db.one("SELECT id FROM users WHERE username='owner'")["id"]
+    second_id = Auth(db).create_user("second", PW, "operator")
+    job = add_job(db, "scheduled-owner-score")
+    fact(db, "skill", "Python")
+    with tenancy.as_owner(second_id):
+        fact(db, "skill", "Go")
+    from careeros.api.app import make_handlers
+
+    with tenancy.as_owner(None):
+        result = make_handlers()["rescore"](db, {})
+    assert result["rescored"] == 2
+    assert db.query("SELECT owner_id FROM job_scores WHERE job_id=? ORDER BY owner_id", (job["id"],)) == [
+        {"owner_id": owner_id}, {"owner_id": second_id},
+    ]
+
+
+def test_personal_credentials_are_scoped_and_workspace_keys_are_admin_only(client):
+    owner_id = client.get("/api/me").json()["user"]["id"]
+    first_name = f"mail:imap:{owner_id}"
+    assert client.put(f"/api/credentials/{first_name}", json={"provider": "imap", "secret": "first-secret"}).status_code == 200
+    assert client.put("/api/credentials/api:startupjobs_api_key", json={"provider": "api", "secret": "workspace-secret"}).status_code == 200
+    second_id = Auth(client.app.state.db).create_user("second", PW, "operator")
+    with TestClient(client.app, base_url="http://testserver") as other:
+        login = other.post("/api/login", json={"username": "second", "password": PW})
+        other.headers["X-CSRF-Token"] = login.json()["csrf"]
+        assert other.get("/api/credentials").json() == []
+        assert other.put(f"/api/credentials/{first_name}", json={"provider": "imap", "secret": "stolen"}).status_code == 404
+        assert other.delete("/api/credentials/api:startupjobs_api_key").status_code == 404
+        second_name = f"mail:imap:{second_id}"
+        assert other.put(f"/api/credentials/{second_name}", json={"provider": "imap", "secret": "second-secret"}).status_code == 200
+        names = {item["name"] for item in other.get("/api/credentials").json()}
+        assert names == {second_name}
+        assert "first-secret" not in other.get("/api/credentials").text
+        assert "workspace-secret" not in other.get("/api/credentials").text

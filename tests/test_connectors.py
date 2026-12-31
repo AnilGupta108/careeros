@@ -2,6 +2,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from careeros import assist
+from careeros import tenancy
 from careeros.api.app import create_app
 from careeros.config import Config
 from careeros.db import Database
@@ -12,7 +13,10 @@ MODEL = {"model": "m", "provider_id": "primary"}
 
 @pytest.fixture()
 def db(tmp_path):
-    return Database(tmp_path / "t.db")
+    d = Database(tmp_path / "t.db")
+    uid = d.execute("INSERT INTO users (username, password_hash, role, created_at) VALUES ('owner','x','admin','x')")
+    with tenancy.as_owner(uid):
+        yield d
 
 
 @pytest.fixture()
@@ -20,8 +24,10 @@ def client(tmp_path):
     cfg = Config(home=tmp_path, host="127.0.0.1", port=0)
     with TestClient(create_app(cfg, start_worker=False), base_url="http://testserver") as c:
         c.post("/api/setup", json={"username": "admin", "password": PW})
-        c.headers["X-CSRF-Token"] = c.post("/api/login", json={"username": "admin", "password": PW}).json()["csrf"]
-        yield c
+        r = c.post("/api/login", json={"username": "admin", "password": PW})
+        c.headers["X-CSRF-Token"] = r.json()["csrf"]
+        with tenancy.as_owner(r.json()["user"]["id"]):
+            yield c
 
 
 def test_check_claims_flags_unverified_skills_and_numbers():

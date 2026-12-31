@@ -23,7 +23,7 @@ async function boot() {
   const health = await fetch("/api/health").then((r) => r.json()).catch(() => ({}));
   state.version = typeof health.version === "string" ? health.version : "";
   if (!state.user) {
-    try { const me = await api("/api/me"); state.user = me.user; state.csrf = me.csrf; } catch { return loginView(health.needs_setup); }
+    try { const me = await api("/api/me"); state.user = me.user; state.csrf = me.csrf; state.viewAs = me.view_as || null; } catch { return loginView(health.needs_setup); }
   }
   const [callbackPage, callbackQuery = ""] = location.hash.slice(1).split("?", 2);
   const callbackError = new URLSearchParams(callbackQuery).get("error");
@@ -150,7 +150,7 @@ function totpLoginView(back) {
 }
 
 const closeMenu = () => document.body.classList.remove("menu-open");
-const signOut = async () => { await act(() => post("/api/logout")); state.user = null; boot(); };
+const signOut = async () => { await act(() => post("/api/logout")); state.user = null; state.viewAs = null; boot(); };
 const themeBtn = (cls = "btn icon-btn") => h("button", { class: cls, type: "button", "data-theme-toggle": "", "aria-pressed": String(state.theme === "dark"),
   "aria-label": "Toggle dark mode", title: "Toggle dark mode", onclick: toggleTheme }, icon(state.theme === "dark" ? "sun" : "moon"));
 
@@ -181,7 +181,7 @@ function shell() {
     chip);
   const skip = h("a", { class: "skip", href: "#page", onclick: (e) => { e.preventDefault(); $("#page").focus(); } }, "Skip to content");
   $("#app").replaceChildren(skip, h("div", { class: "shell" }, side, h("div", { class: "scrim", "aria-hidden": "true", onclick: closeMenu }),
-    h("div", { class: "main" }, top, h("main", { class: "page", id: "page", tabindex: "-1" }))));
+    h("div", { class: "main" }, top, viewAsBanner(), h("main", { class: "page", id: "page", tabindex: "-1" }))));
   const SEQ = { h: "home", j: "jobs", i: "inbox", p: "pipeline", r: "resumes", a: "mysettings" };
   let seqAt = 0;
   document.onkeydown = (e) => {
@@ -1993,6 +1993,21 @@ PAGES.sql = async () => {
   return h("div", {}, pageHead("SQL console", "Single read-only SELECT. Secret tables are blocked."), h("div", { class: "card" }, ta, h("button", { class: "btn pri", style: "margin:10px 0", onclick: run }, "Run"), out));
 };
 
+// Admin support view: the whole app shows the chosen user's data, read-only; every switch is audited server-side.
+async function setViewAs(userId) {
+  const r = await act(() => post("/api/view-as", { user_id: userId }));
+  if (!r) return;
+  state.viewAs = r.view_as; state.user = null; location.hash = "#home"; boot();
+}
+
+function viewAsBanner() {
+  const v = state.viewAs;
+  if (!v) return null;
+  return h("div", { class: "viewas", role: "status" }, icon("eye"),
+    h("span", {}, "Viewing ", h("b", {}, v.username), "\u2019s workspace \u00b7 read-only"),
+    h("button", { class: "btn sm", type: "button", onclick: () => setViewAs(null) }, "Exit view"));
+}
+
 // ---------- Users / Settings / Audit / Backups ----------
 PAGES.users = async () => {
   const rows = await api("/api/users");
@@ -2000,12 +2015,13 @@ PAGES.users = async () => {
     if (!(await confirmBox(`Reset two-step verification for ${u.username}? Their authenticator key and recovery codes are deleted; they sign in with only their password until they turn it on again.`, "Reset 2FA", true))) return;
     if (await act(() => post(`/api/users/${u.id}/2fa/reset`), "Two-step verification reset")) refresh();
   };
-  return h("div", {}, pageHead("Users", "Roles: viewer, operator, admin.", h("button", { class: "btn pri", onclick: async () => { const v = await modal("Add user", [{ label: "Username" }, { label: "Password (12+ chars)", type: "password" }, { label: "Role", type: "select", options: ["operator", "viewer", "admin"] }], "Create"); if (v && await act(() => post("/api/users", { username: v[0], password: v[1], role: v[2] }), "User created")) refresh(); } }, "Add user")),
+  return h("div", {}, pageHead("Users", "Roles: viewer, operator, admin. Each user's profile, resumes, applications and outreach are private to them.", h("button", { class: "btn pri", onclick: async () => { const v = await modal("Add user", [{ label: "Username" }, { label: "Password (12+ chars)", type: "password" }, { label: "Role", type: "select", options: ["operator", "viewer", "admin"] }], "Create"); if (v && await act(() => post("/api/users", { username: v[0], password: v[1], role: v[2] }), "User created")) refresh(); } }, "Add user")),
     h("div", { class: "card" }, table([{ label: "User", key: "username" }, { label: "Role", render: (u) => h("select", { onchange: (e) => act(() => patch(`/api/users/${u.id}`, { role: e.target.value }), "Role updated").then(refresh) }, ["admin", "operator", "viewer"].map((r) => h("option", { value: r, selected: r === u.role }, r))) },
       { label: "Active", render: (u) => toggle(!u.disabled, (v) => act(() => patch(`/api/users/${u.id}`, { disabled: !v })).then(refresh)) },
       { label: "2-step", render: (u) => u.totp_enabled ? h("div", { class: "row", style: "gap:6px;flex-wrap:nowrap" }, tag("On", "good"),
         h("button", { class: "btn sm", type: "button", title: "Use when the user lost their authenticator device and recovery codes", onclick: () => reset2fa(u) }, "Reset 2FA")) : tag("Off") },
-      { label: "Created", render: (u) => ago(u.created_at) }], rows)));
+      { label: "Created", render: (u) => ago(u.created_at) },
+      { label: "", render: (u) => u.id === state.user.id || u.disabled ? null : h("button", { class: "btn sm ghost", type: "button", title: `See ${u.username}'s workspace read-only (audited)`, onclick: () => setViewAs(u.id) }, icon("eye"), "View as") }], rows)));
 };
 
 // Self-service two-step verification (TOTP). The key is shown only during setup; recovery codes only once after confirming.

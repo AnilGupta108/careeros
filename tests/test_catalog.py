@@ -31,9 +31,22 @@ def test_import_respects_limit_and_is_idempotent(db):
 
 
 def test_storage_cap_flags_full(db, monkeypatch):
+    monkeypatch.setattr(catalog, "_volume", lambda path: None)
     assert not catalog.db_full(db)
-    monkeypatch.setattr(catalog, "db_cap_bytes", lambda: 1)
+    monkeypatch.setattr(catalog, "db_cap_bytes", lambda *a: 1)
     assert catalog.db_full(db)
+
+
+def test_cap_shrinks_to_small_volume_and_reserves_free_space(db, monkeypatch):
+    monkeypatch.delenv("CAREEROS_MAX_DB_MB", raising=False)
+    mb = 1024 * 1024
+    monkeypatch.setattr(catalog, "_volume", lambda path: (500 * mb, 400 * mb))
+    assert catalog.db_cap_bytes(db.path) == int(500 * mb * catalog.VOLUME_SHARE)
+    assert not catalog.db_full(db)
+    monkeypatch.setattr(catalog, "_volume", lambda path: (500 * mb, 30 * mb))
+    assert catalog.db_full(db)
+    monkeypatch.setenv("CAREEROS_MAX_DB_MB", "123")
+    assert catalog.db_cap_bytes(db.path) == 123 * mb
 
 
 def test_import_endpoint_is_admin_only_and_reports_storage(client):

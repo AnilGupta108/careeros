@@ -21,6 +21,8 @@ Jobs, job sources, AI job analysis, schedules, the worker queue, workspace setti
 
 On upgrade, rows are attributed to the user named in the matching audit event (or `verified_by`, `approved_by`, `created_by`); anything without a trace goes to the first admin. Review Profile & facts after upgrading and delete facts that are not yours.
 
+Match scores are derived data, so migration 9 drops them instead of copying them (a copy doubles the largest table on a small volume). On the first start after the upgrade, a background `rescore` job rebuilds scores for every user who has verified skills.
+
 ## Admin "View as"
 
 Users page → **View as** shows that user's workspace read-only (writes return 403) with a banner and **Exit view**. Start and stop are recorded in the audit log (`admin.view_as.start` / `.stop`). Mailbox content stays private even then. The SQL console and Data browser remain admin-only raw tools over the whole database.

@@ -568,6 +568,34 @@ def test_migration_from_v8_tolerates_legacy_orphans_and_drops_derived_scores(tmp
     assert d.one("SELECT owner_id FROM applications")["owner_id"] == d.one("SELECT id FROM users WHERE username='boss'")["id"]
 
 
+def test_migration_on_full_disk_fails_cleanly_and_leaves_v8_intact(tmp_path, monkeypatch):
+    import careeros.db as dbmod
+    path = tmp_path / "full.db"
+    conn = sqlite3.connect(path)
+    for i, script in enumerate(MIGRATIONS[:8], start=1):
+        conn.executescript(script)
+        conn.execute(f"PRAGMA user_version={i}")
+    conn.execute("INSERT INTO users (username, password_hash, role, created_at) VALUES ('boss','x','admin','x')")
+    conn.execute("INSERT INTO candidate_facts (kind, subject, created_at) VALUES ('skill','Legacy','x')")
+    conn.commit()
+    conn.close()
+    real = dbmod.connect
+
+    def no_room(p, readonly=False):
+        c = real(p, readonly)
+        c.execute(f"PRAGMA max_page_count={c.execute('PRAGMA page_count').fetchone()[0]}")
+        return c
+    monkeypatch.setattr(dbmod, "connect", no_room)
+    with pytest.raises(RuntimeError, match="volume is full"):
+        dbmod.migrate(path)
+    monkeypatch.setattr(dbmod, "connect", real)
+    check = sqlite3.connect(path)
+    assert check.execute("PRAGMA user_version").fetchone()[0] == 8
+    assert check.execute("SELECT subject FROM candidate_facts").fetchall() == [("Legacy",)]
+    check.close()
+    assert dbmod.migrate(path) == len(MIGRATIONS)
+
+
 def test_migration_from_v8_keeps_old_data_invisible_to_new_users(tmp_path):
     path = tmp_path / "old2.db"
     conn = sqlite3.connect(path)

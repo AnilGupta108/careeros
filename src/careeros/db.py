@@ -198,6 +198,12 @@ MIGRATIONS: list[str] = [
     """,
     """
     -- Per-user isolation (see tenancy.py). Existing shared rows are attributed from the audit log, else the first admin.
+    -- Scores are derived data: dropped first (never copied) so the rest of this migration reuses their pages on a small volume; rescored per user after start-up.
+    DROP TABLE job_scores;
+    CREATE TABLE job_scores (
+        owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+        score REAL NOT NULL, verdict TEXT NOT NULL, breakdown TEXT NOT NULL, formula_version TEXT NOT NULL, scored_at TEXT NOT NULL,
+        PRIMARY KEY (owner_id, job_id));
     ALTER TABLE candidate_facts ADD COLUMN owner_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
     ALTER TABLE resume_versions ADD COLUMN owner_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
     ALTER TABLE cover_letters ADD COLUMN owner_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
@@ -210,12 +216,6 @@ MIGRATIONS: list[str] = [
     ALTER TABLE studio_builds ADD COLUMN owner_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
     ALTER TABLE worker_jobs ADD COLUMN owner_id INTEGER;
     ALTER TABLE sessions ADD COLUMN view_as INTEGER REFERENCES users(id) ON DELETE SET NULL;
-    -- Scores are derived data: drop rather than copy (a copy doubles the largest table on a small volume); rescored per user after start-up.
-    DROP TABLE job_scores;
-    CREATE TABLE job_scores (
-        owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
-        score REAL NOT NULL, verdict TEXT NOT NULL, breakdown TEXT NOT NULL, formula_version TEXT NOT NULL, scored_at TEXT NOT NULL,
-        PRIMARY KEY (owner_id, job_id));
     CREATE INDEX idx_job_scores_job ON job_scores(job_id);
     CREATE INDEX idx_job_scores_rank ON job_scores(owner_id, score DESC);
     CREATE TABLE applications_new (
@@ -306,6 +306,9 @@ MIGRATIONS: list[str] = [
 ]
 
 
+WAL_SIZE_LIMIT = 32 * 1024 * 1024  # truncate the WAL after checkpoints so it never keeps a large file on a small volume
+
+
 def connect(path: Path | str, readonly: bool = False) -> sqlite3.Connection:
     if readonly:
         uri = Path(path).resolve().as_uri() + "?mode=ro"
@@ -313,6 +316,7 @@ def connect(path: Path | str, readonly: bool = False) -> sqlite3.Connection:
     else:
         conn = sqlite3.connect(str(path), timeout=10, isolation_level=None)
         conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(f"PRAGMA journal_size_limit={WAL_SIZE_LIMIT}")
     conn.row_factory = sqlite3.Row
     tenancy.register(conn)
     conn.execute("PRAGMA foreign_keys=ON")
@@ -324,6 +328,9 @@ def migrate(path: Path | str) -> int:
     conn = connect(path)
     try:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version < len(MIGRATIONS):
+            # A previously failed migration can leave a huge WAL behind; reclaim it before needing disk space again.
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         # Table rebuilds need foreign keys off (SQLite's documented ALTER procedure); integrity is checked before commit.
         conn.execute("PRAGMA foreign_keys=OFF")
         for index, script in enumerate(MIGRATIONS[version:], start=version):
@@ -338,8 +345,14 @@ def migrate(path: Path | str) -> int:
                     raise sqlite3.IntegrityError(f"migration {index + 1} broke foreign keys (table, parent): {broken}")
                 conn.execute(f"PRAGMA user_version={index + 1}")
                 conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
+            except Exception as exc:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                if isinstance(exc, sqlite3.OperationalError) and "full" in str(exc):
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    raise RuntimeError(
+                        f"migration {index + 1} needs more disk space next to {path}: the volume is full. "
+                        "Increase the volume size or free space (CAREEROS_MAX_DB_MB lowers the job catalogue cap); nothing was changed.") from exc
                 raise
         return conn.execute("PRAGMA user_version").fetchone()[0]
     finally:

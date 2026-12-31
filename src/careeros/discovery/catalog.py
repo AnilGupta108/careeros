@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import io
 import os
+import shutil
 
 import httpx
 
@@ -16,17 +17,36 @@ ATTRIBUTION = "Board list: storesignalhq/ats-job-boards (CC BY 4.0)"
 MAX_CATALOG_BYTES = 8 * 1024 * 1024
 MAX_IMPORT = 20000
 DEFAULT_DB_CAP_MB = 400  # protects the small Railway volume; override with CAREEROS_MAX_DB_MB
+VOLUME_SHARE = 0.55
+FREE_SHARE = 0.15  # keep this share of the volume free
+MIN_FREE_BYTES = 64 * 1024 * 1024
 
 
 class CatalogError(Exception):
     pass
 
 
-def db_cap_bytes() -> int:
+def _volume(db_path) -> tuple[int, int] | None:
     try:
-        return max(50, int(os.environ.get("CAREEROS_MAX_DB_MB", DEFAULT_DB_CAP_MB))) * 1024 * 1024
-    except ValueError:
-        return DEFAULT_DB_CAP_MB * 1024 * 1024
+        usage = shutil.disk_usage(os.path.dirname(os.path.abspath(db_path)) or ".")
+        return usage.total, usage.free
+    except OSError:
+        return None
+
+
+def db_cap_bytes(db_path=None) -> int:
+    """CAREEROS_MAX_DB_MB if set; otherwise 400 MB, lowered to 55% of a small volume (room for the WAL and migrations)."""
+    raw = os.environ.get("CAREEROS_MAX_DB_MB")
+    if raw:
+        try:
+            return max(50, int(raw)) * 1024 * 1024
+        except ValueError:
+            pass
+    cap = DEFAULT_DB_CAP_MB * 1024 * 1024
+    volume = _volume(db_path) if db_path is not None else None
+    if volume:
+        cap = min(cap, max(50 * 1024 * 1024, int(volume[0] * VOLUME_SHARE)))
+    return cap
 
 
 def db_bytes(db: Database) -> int:
@@ -40,7 +60,10 @@ def db_bytes(db: Database) -> int:
 
 
 def db_full(db: Database) -> bool:
-    return db_bytes(db) >= db_cap_bytes()
+    if db_bytes(db) >= db_cap_bytes(db.path):
+        return True
+    volume = _volume(db.path)
+    return bool(volume) and volume[1] < max(MIN_FREE_BYTES, int(volume[0] * FREE_SHARE))
 
 
 def fetch_catalog(client: httpx.Client | None = None) -> str:

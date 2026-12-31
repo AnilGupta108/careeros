@@ -451,9 +451,9 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
 
     @app.get("/api/admin/storage")
     def storage_status(_s: dict = Depends(admin)) -> dict:
-        from ..discovery.catalog import ATTRIBUTION, db_bytes, db_cap_bytes
-        used, cap = db_bytes(db), db_cap_bytes()
-        return {"used_bytes": used, "cap_bytes": cap, "full": used >= cap, "attribution": ATTRIBUTION,
+        from ..discovery.catalog import ATTRIBUTION, db_bytes, db_cap_bytes, db_full
+        used, cap = db_bytes(db), db_cap_bytes(db.path)
+        return {"used_bytes": used, "cap_bytes": cap, "full": db_full(db), "attribution": ATTRIBUTION,
                 "open_jobs": db.one("SELECT COUNT(*) n FROM jobs WHERE status='open'")["n"],
                 "sources": db.one("SELECT COUNT(*) n FROM job_sources")["n"]}
 

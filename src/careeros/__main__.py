@@ -102,6 +102,8 @@ def main(argv: list[str] | None = None) -> int:
 
     import uvicorn
     from .api.app import create_app
+    from .storage import compact_if_needed
+    compact_if_needed(config.db_path)
     print(f"CareerOS on http://{config.host}:{config.port}  (data: {config.home})")
     log_config = copy.deepcopy(uvicorn.config.LOGGING_CONFIG)
     log_config.setdefault("filters", {})["redact_oauth_query"] = {"()": OAuthAccessLogFilter}

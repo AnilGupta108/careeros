@@ -58,6 +58,7 @@ Run these in `d:\anilgupta\wing2` (PowerShell).
 
 - Data and credentials live on the Railway volume at `/data` (database and `secret.key`). A redeploy does not erase them.
 - Never delete or replace the volume or `secret.key`, or saved keys become unreadable.
+- The Railway trial volume is only about 0.5 GB. The job catalogue is capped at 55% of the volume (or `CAREEROS_MAX_DB_MB`) and syncing pauses when free space runs low. If the volume ever fills, start-up compacts the database automatically, removing only old public catalogue jobs that no user record uses; user data is never removed. The Deploy Logs then show a `storage: ... compacted` line.
 - Keys and secrets are entered only inside the app (Cloud and AI pages). They are never put in code, in Git or in chat.
 
 ## If a deploy fails
@@ -92,3 +93,4 @@ Add one line per change under this heading.
 - 2026-12-31: Resume Studio (Profile → Resume Studio): tailored resumes from verified facts, ATS score, one-click suggestions, 6 templates, PDF/Word/TXT, recruiter view, versions, plans. New dependency `reportlab`.
 - 2026-12-31: Resume Studio "Fix everything → 90+": one-click apply of all suggestions plus attested confirmation of missing skills; reaches 90–100 only when your confirmed skills cover the posting.
 - 2026-12-31: Per-user data isolation: each account sees only its own profile facts, resumes, Studio builds, applications, scores, contacts, outreach, chat and preferences. Admin "View as" (Users page) is read-only and audited. Jobs, sources, AI/cloud keys stay shared and admin-managed. Database migration 9 runs automatically on deploy.
+- 2026-12-31: Fixed the crash after the isolation deploy: the volume was full, so migration 9 could not run. Added start-up compaction, a volume-aware catalogue cap, a WAL size limit, streamed (low-memory) rescoring, and per-user scores are rebuilt in the background after the upgrade.

@@ -71,7 +71,7 @@ def sync_due(db: Database, budget: float = BUDGET_SECONDS, client=None) -> dict:
             due.append(s)
 
     def one(s: dict):
-        if time.monotonic() - started > budget:
+        if time.monotonic() - started > budget or db_full(db):
             return s, "deferred", None
         try:
             return s, "ok", run_source(db, s["id"], client)

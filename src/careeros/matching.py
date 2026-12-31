@@ -221,14 +221,19 @@ def get_prefs(db: Database) -> dict:
 def rescore_all(db: Database) -> int:
     skills, prefs = verified_skill_levels(db), get_prefs(db)
     fx = get_rates(db) if prefs.get("salary_floor") and prefs.get("salary_currency") else None
-    jobs = db.query("SELECT j.*, json_extract(a.analysis, '$.min_years_experience') AS ai_min_years FROM jobs j "
-                    "LEFT JOIN job_analysis a ON a.job_id=j.id AND a.content_hash=j.content_hash WHERE j.status!='closed'")
+    count = 0
     with db.tx() as conn:
-        for job in jobs:
-            result = score_job(job, skills, prefs, fx)
-            conn.execute("INSERT INTO job_scores (owner_id,job_id,score,verdict,breakdown,formula_version,scored_at) "
-                         "VALUES (current_owner(),?,?,?,?,?,?) ON CONFLICT(owner_id,job_id) DO UPDATE SET score=excluded.score,"
-                         " verdict=excluded.verdict, breakdown=excluded.breakdown, formula_version=excluded.formula_version,"
-                         " scored_at=excluded.scored_at",
-                         (job["id"], result["score"], result["verdict"], json.dumps(result), FORMULA_VERSION, now_iso()))
-    return len(jobs)
+        # Stream in batches: the shared catalogue can hold far more jobs than fit comfortably in memory.
+        cursor = conn.execute("SELECT j.*, json_extract(a.analysis, '$.min_years_experience') AS ai_min_years FROM jobs j "
+                              "LEFT JOIN job_analysis a ON a.job_id=j.id AND a.content_hash=j.content_hash WHERE j.status!='closed'")
+        while batch := cursor.fetchmany(500):
+            for row in batch:
+                job = dict(row)
+                count += 1
+                result = score_job(job, skills, prefs, fx)
+                conn.execute("INSERT INTO job_scores (owner_id,job_id,score,verdict,breakdown,formula_version,scored_at) "
+                             "VALUES (current_owner(),?,?,?,?,?,?) ON CONFLICT(owner_id,job_id) DO UPDATE SET score=excluded.score,"
+                             " verdict=excluded.verdict, breakdown=excluded.breakdown, formula_version=excluded.formula_version,"
+                             " scored_at=excluded.scored_at",
+                             (job["id"], result["score"], result["verdict"], json.dumps(result), FORMULA_VERSION, now_iso()))
+    return count

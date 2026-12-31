@@ -210,13 +210,12 @@ MIGRATIONS: list[str] = [
     ALTER TABLE studio_builds ADD COLUMN owner_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
     ALTER TABLE worker_jobs ADD COLUMN owner_id INTEGER;
     ALTER TABLE sessions ADD COLUMN view_as INTEGER REFERENCES users(id) ON DELETE SET NULL;
-    CREATE TABLE job_scores_new (
+    -- Scores are derived data: drop rather than copy (a copy doubles the largest table on a small volume); rescored per user after start-up.
+    DROP TABLE job_scores;
+    CREATE TABLE job_scores (
         owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
         score REAL NOT NULL, verdict TEXT NOT NULL, breakdown TEXT NOT NULL, formula_version TEXT NOT NULL, scored_at TEXT NOT NULL,
         PRIMARY KEY (owner_id, job_id));
-    INSERT INTO job_scores_new SELECT (SELECT COALESCE((SELECT min(id) FROM users WHERE role='admin'), (SELECT min(id) FROM users))), job_id, score, verdict, breakdown, formula_version, scored_at FROM job_scores WHERE (SELECT COALESCE((SELECT min(id) FROM users WHERE role='admin'), (SELECT min(id) FROM users))) IS NOT NULL;
-    DROP TABLE job_scores;
-    ALTER TABLE job_scores_new RENAME TO job_scores;
     CREATE INDEX idx_job_scores_job ON job_scores(job_id);
     CREATE INDEX idx_job_scores_rank ON job_scores(owner_id, score DESC);
     CREATE TABLE applications_new (
@@ -330,12 +329,13 @@ def migrate(path: Path | str) -> int:
         for index, script in enumerate(MIGRATIONS[version:], start=version):
             conn.execute("BEGIN IMMEDIATE")
             try:
-                before = {tuple(r) for r in conn.execute("PRAGMA foreign_key_check").fetchall()}
+                before = _fk_violations(conn)
                 for statement in _split(script):
                     conn.execute(statement)
-                broken = [r for r in conn.execute("PRAGMA foreign_key_check").fetchall() if tuple(r) not in before]
+                after = _fk_violations(conn)
+                broken = {key: n - before.get(key, 0) for key, n in after.items() if n > before.get(key, 0)}
                 if broken:
-                    raise sqlite3.IntegrityError(f"migration {index + 1} broke {len(broken)} foreign key(s): {[tuple(r) for r in broken[:5]]}")
+                    raise sqlite3.IntegrityError(f"migration {index + 1} broke foreign keys (table, parent): {broken}")
                 conn.execute(f"PRAGMA user_version={index + 1}")
                 conn.execute("COMMIT")
             except Exception:
@@ -344,6 +344,15 @@ def migrate(path: Path | str) -> int:
         return conn.execute("PRAGMA user_version").fetchone()[0]
     finally:
         conn.close()
+
+
+def _fk_violations(conn: sqlite3.Connection) -> dict[tuple[str, str], int]:
+    """Count violations per (table, parent); rowids change when a table is rebuilt, so they cannot be compared."""
+    counts: dict[tuple[str, str], int] = {}
+    for row in conn.execute("PRAGMA foreign_key_check"):
+        key = (row[0], row[2])
+        counts[key] = counts.get(key, 0) + 1
+    return counts
 
 
 def _split(script: str) -> list[str]:

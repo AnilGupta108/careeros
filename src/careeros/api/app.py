@@ -146,6 +146,12 @@ def create_app(config: Config, start_worker: bool = True) -> FastAPI:
     def _start() -> None:
         app.state.started_at = datetime.now(timezone.utc)
         if start_worker:
+            # Scores are dropped by the isolation migration; rebuild them per user in the background.
+            if (db.one("SELECT 1 x FROM candidate_facts WHERE kind='skill' AND status='verified' LIMIT 1")
+                    and not db.one("SELECT 1 x FROM job_scores LIMIT 1")
+                    and not db.one("SELECT 1 x FROM worker_jobs WHERE kind='rescore' AND status IN ('queued','running')")):
+                with tenancy.as_owner(None):
+                    enqueue(db, "rescore", {}, max_attempts=1)
             worker.start()
 
     @app.on_event("shutdown")

@@ -1,0 +1,2 @@
+[console_scripts]
+careeros = careeros.__main__:main

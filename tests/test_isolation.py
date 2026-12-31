@@ -551,6 +551,23 @@ def test_migration_from_v8_attributes_rows_to_first_admin(tmp_path):
         assert rows and all(r["owner_id"] == boss for r in rows), table
 
 
+def test_migration_from_v8_tolerates_legacy_orphans_and_drops_derived_scores(tmp_path):
+    path = tmp_path / "old3.db"
+    conn = sqlite3.connect(path)
+    for i, script in enumerate(MIGRATIONS[:8], start=1):
+        conn.executescript(script)
+        conn.execute(f"PRAGMA user_version={i}")
+    conn.execute("INSERT INTO users (username, password_hash, role, created_at) VALUES ('boss','x','admin','x')")
+    conn.execute("INSERT INTO job_scores VALUES (999,50,'v','{}','2','x')")  # orphan written while foreign keys were off
+    conn.execute("INSERT INTO applications (job_id, state, created_at, updated_at) VALUES (998,'draft','x','x')")
+    conn.commit()
+    conn.close()
+    d = Database(path)
+    assert d.one("PRAGMA user_version")["user_version"] == len(MIGRATIONS)
+    assert d.query("SELECT 1 FROM job_scores") == []
+    assert d.one("SELECT owner_id FROM applications")["owner_id"] == d.one("SELECT id FROM users WHERE username='boss'")["id"]
+
+
 def test_migration_from_v8_keeps_old_data_invisible_to_new_users(tmp_path):
     path = tmp_path / "old2.db"
     conn = sqlite3.connect(path)
